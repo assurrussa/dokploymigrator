@@ -36,11 +36,14 @@ const (
 
 // Server describes a Dokploy server node.
 type Server struct {
-	ID            string       `json:"id"`
-	Name          string       `json:"name"`
-	Status        ServerStatus `json:"status"`
-	LastSeenAt    *time.Time   `json:"lastSeenAt,omitempty"`
-	ResourceCount int          `json:"resourceCount"`
+	ID             string       `json:"id"`
+	Name           string       `json:"name"`
+	Status         ServerStatus `json:"status"`
+	ServerStatus   string       `json:"serverStatus,omitempty"`
+	ServerType     string       `json:"serverType,omitempty"`
+	OrganizationID string       `json:"organizationId,omitempty"`
+	LastSeenAt     *time.Time   `json:"lastSeenAt,omitempty"`
+	ResourceCount  int          `json:"resourceCount"`
 }
 
 // Resource describes an entity currently bound to a Dokploy server.
@@ -99,10 +102,11 @@ type PlanRow struct {
 
 // MigrationPlan is the complete dry-run result for a source-target pair.
 type MigrationPlan struct {
-	ID             string    `json:"id"`
-	SourceServerID string    `json:"sourceServerId"`
-	TargetServerID string    `json:"targetServerId"`
-	CreatedAt      time.Time `json:"createdAt"`
-	SchemaHash     string    `json:"schemaHash"`
-	Rows           []PlanRow `json:"rows"`
+	ID                         string    `json:"id"`
+	SourceServerID             string    `json:"sourceServerId"`
+	TargetServerID             string    `json:"targetServerId"`
+	CreatedAt                  time.Time `json:"createdAt"`
+	SchemaHash                 string    `json:"schemaHash"`
+	Rows                       []PlanRow `json:"rows"`
+	ExcludedOtherOrganizations int       `json:"excludedOtherOrganizations,omitempty"`
 }

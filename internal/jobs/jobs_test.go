@@ -128,6 +128,9 @@ func TestRollbackPassesSchemaApproval(t *testing.T) {
 	manager := NewManager(store, fakeDB, nil)
 	plan := testPlan()
 	job := createTestJob(t, ctx, store, plan)
+	if err := manager.Apply(ctx, job.ID, plan, testApplyOptions()); err != nil {
+		t.Fatal(err)
+	}
 
 	if err := manager.Rollback(ctx, job.ID, plan, RollbackOptions{
 		SchemaHashApproval: testSchemaHash,
@@ -146,6 +149,9 @@ func TestRollbackRecordsFailureEvent(t *testing.T) {
 	manager := NewManager(store, fakeDB, nil)
 	plan := testPlan()
 	job := createTestJob(t, ctx, store, plan)
+	if err := manager.Apply(ctx, job.ID, plan, testApplyOptions()); err != nil {
+		t.Fatal(err)
+	}
 
 	err := manager.Rollback(ctx, job.ID, plan, RollbackOptions{
 		SchemaHashApproval: testSchemaHash,
@@ -157,8 +163,8 @@ func TestRollbackRecordsFailureEvent(t *testing.T) {
 	if getErr != nil {
 		t.Fatalf("GetJob() error = %v", getErr)
 	}
-	if gotJob.Status != state.JobFailed || gotJob.Checkpoint != "rollback-retarget" {
-		t.Fatalf("job state = %s/%s, want failed/rollback-retarget", gotJob.Status, gotJob.Checkpoint)
+	if gotJob.Status != state.JobFailed || gotJob.Checkpoint != "rollback-retarget-uncertain" {
+		t.Fatalf("job state = %s/%s, want failed/rollback-retarget-uncertain", gotJob.Status, gotJob.Checkpoint)
 	}
 	events, listErr := store.ListEvents(ctx, job.ID)
 	if listErr != nil {
@@ -285,6 +291,7 @@ func TestApplyRequiresStoredDryRunPlan(t *testing.T) {
 		TargetServerID: testTargetServerID,
 		Mode:           string(model.ModeDeadRecovery),
 		Status:         state.JobPaused,
+		Checkpoint:     "dry-run-ready",
 	}
 	if err := store.CreateJob(ctx, job); err != nil {
 		t.Fatalf("CreateJob() error = %v", err)
@@ -461,6 +468,7 @@ func createTestJob(t *testing.T, ctx context.Context, store *state.Store, plan m
 		TargetServerID: plan.TargetServerID,
 		Mode:           string(model.ModeDeadRecovery),
 		Status:         state.JobPaused,
+		Checkpoint:     "dry-run-ready",
 	}
 	if err := store.CreateJob(ctx, job); err != nil {
 		t.Fatalf("CreateJob() error = %v", err)

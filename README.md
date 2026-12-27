@@ -8,15 +8,21 @@ The app is designed to run as a normal Docker Compose application in Dokploy.
 
 ## Project Status
 
-Dokploy Migrator is pre-stable. The current production scope is metadata retargeting for recovery from a dead Dokploy server. S3 backup discovery and SSH restore command primitives exist in the codebase, but the full data restore wizard is not implemented yet.
+Dokploy Migrator is pre-stable. The UI includes a read-only outage assessment and a separately enabled recovery workflow for selected PostgreSQL databases, named volumes, applications and Compose services. See the [recovery guide](docs/recovery.md) for limits and required evidence.
 
 There are no stable releases yet. For production use after the first release, pin a versioned container image instead of relying on a moving branch or `latest`.
 
+## Assess an outage
+
+Click **Scan servers**, then **What happens if this server goes down?** on a server row. This requires Basic Auth and a Dokploy v0.32 PostgreSQL connection. The report lists affected projects, services, domain names, storage dependencies and backup history. Optional pinned SSH and S3 connections verify actual mounts and archive presence. The report requires no target or write approval.
+
+Use [Dokploy Transfer](https://docs.dokploy.com/docs/core/transfer-service) for planned moves with a working source. For a lost source, preserve its entry in Dokploy until dependent services have been recovered.
+
 ## Best Fit
 
-Use Dokploy Migrator when the failed step is Dokploy metadata still pointing resources at an unavailable server and the affected resources can be redeployed after a reviewed `serverId` retarget. It is easiest to reason about in single-host or non-Swarm application recovery paths for Applications, Compose stacks, and Dokploy-managed databases.
+Use Dokploy Migrator when the failed step is Dokploy metadata still pointing resources at an unavailable server and the affected resources can be redeployed after a reviewed `serverId` retarget. Use a single-node deployment host for the optional restore workflow.
 
-In Docker Swarm environments, treat this as a database-level recovery helper only. Swarm keeps separate manager, service, task, network, volume, and routing state; Dokploy Migrator does not move Swarm services, reschedule tasks, migrate volumes, or repair overlay networks. After any metadata retarget, verify and redeploy the affected resources in Dokploy and inspect Docker/Swarm state manually.
+In Docker Swarm environments, plan the infrastructure recovery separately. Swarm keeps separate manager, service, task, network, volume, and routing state; Dokploy Migrator does not move Swarm services, reschedule tasks, migrate volumes, or repair overlay networks. Verify the recovered resources and inspect Docker/Swarm state manually.
 
 ## What It Does Today
 
@@ -31,17 +37,16 @@ In Docker Swarm environments, treat this as a database-level recovery helper onl
 
 - Does not move running containers, Docker services, Swarm tasks, Docker networks, or Docker volumes.
 - Does not replace a PostgreSQL backup or a real data restore plan.
-- Does not automatically redeploy Dokploy resources after the metadata change.
-- Does not implement the full S3 volume/database restore wizard yet.
+- Metadata apply never triggers a deployment. Restore requires a separate reviewed preview and typed `RESTORE`.
 
 ## Safety Model
 
 - The UI and API require HTTP Basic Auth.
 - Mutating endpoints also require `MIGRATOR_ADMIN_TOKEN`.
 - Apply requires a dry-run plan, `schemaHash` approval, and typed `APPLY`.
-- Rollback requires the reviewed dry-run plan and the same `schemaHash` approval boundary.
+- Rollback requires exactly the applied rows, the original job and the same `schemaHash` approval boundary. Starting recovery locks rollback.
 - If the UI/API schema hash field is empty, writes fall back to `MIGRATOR_SCHEMA_ALLOWLIST`.
-- Writes are executed in one PostgreSQL transaction.
+- Each metadata change uses one PostgreSQL transaction. External recovery steps have a separate journal and can partially complete.
 - The adapter validates schema drift, table allowlists, ID columns, and affected row counts.
 
 Do not expose this app without strong Basic Auth credentials.
@@ -85,7 +90,7 @@ Expected:
 6. Paste `plan.schemaHash`, or leave it empty only if `MIGRATOR_SCHEMA_ALLOWLIST` already contains that hash.
 7. Type `APPLY`.
 8. Apply metadata retargeting for the selected resources.
-9. Verify rows in Dokploy PostgreSQL and redeploy affected resources in Dokploy.
+9. Verify bindings. Preview recovery from the applied job before starting services, or restore data and redeploy manually.
 
 The UI exposes the built-in local Dokploy server through the synthetic ID `__dokploy_local__`, even when it currently owns zero resources. As a source it means `serverId IS NULL`; as a target it makes apply set `serverId = NULL`. It is not a real row in the `server` table.
 
@@ -108,13 +113,14 @@ MIGRATOR_ADMIN_TOKEN=
 DOKPLOY_POSTGRES_DSN=
 MIGRATOR_SCHEMA_ALLOWLIST=
 MIGRATOR_DEAD_AFTER=10m
+MIGRATOR_RECOVERY_CONFIG=
 DOKPLOY_API_BASE_URL=
 DOKPLOY_API_TOKEN=
 DOKPLOY_HEALTH_PATH=/health
 DOKPLOY_DEPLOY_PATH=
 ```
 
-`DOKPLOY_API_BASE_URL` is optional and currently used only for reachability checks during planning.
+Planning can check `DOKPLOY_API_BASE_URL`. Optional automated recovery requires HTTPS, an API key, and [private connector settings](docs/recovery.md).
 
 ## Operator Docs
 
@@ -162,9 +168,9 @@ make e2e-db
 
 - PostgreSQL is the implemented Dokploy database backend.
 - SQLite Dokploy databases are not supported for writes.
-- Full S3 volume/database restore orchestration is not complete.
-- Docker Swarm service/task/network/volume state is not migrated or repaired. Use this tool only as metadata retargeting and verify Docker/Swarm state manually.
-- Dokploy deploy endpoint behavior is version-specific and intentionally not hardcoded yet.
+- Automated recovery supports unencrypted Dokploy v0.32 PostgreSQL custom dumps and regular-file tar volumes on a clean target. Other databases, bind/file dependencies and encrypted archives need manual recovery.
+- Docker Swarm service/task/network/volume state is not migrated or repaired. Verify Docker/Swarm state manually.
+- The deployment adapter targets Dokploy v0.32.0. DNS cutover remains manual.
 
 ## License
 

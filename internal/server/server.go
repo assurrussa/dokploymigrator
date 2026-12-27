@@ -39,9 +39,10 @@ type Config struct {
 
 // Server is the HTTP API and embedded UI.
 type Server struct {
-	cfg     Config
-	store   *state.Store
-	manager *jobs.Manager
+	cfg      Config
+	store    *state.Store
+	manager  *jobs.Manager
+	recovery recoveryEngine
 }
 
 // New creates a server.
@@ -53,6 +54,10 @@ func New(cfg Config, store *state.Store, manager *jobs.Manager) *Server {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/health", s.handleHealth)
+	mux.HandleFunc("GET /api/impact", s.handleImpact)
+	mux.HandleFunc("POST /api/recovery/preview", s.handleRecovery)
+	mux.HandleFunc("POST /api/recovery/run", s.handleRecovery)
+	mux.HandleFunc("GET /api/recovery/status", s.handleProgress)
 	mux.HandleFunc("GET /api/servers", s.handleServers)
 	mux.HandleFunc("GET /api/jobs", s.handleJobs)
 	mux.HandleFunc("DELETE /api/jobs/{id}", s.handleDeleteJob)
@@ -129,7 +134,11 @@ func (s *Server) handleDeleteJob(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, fmt.Errorf("latest %d jobs cannot be deleted", protectedJobCount))
 		return
 	}
-	if err := s.store.DeleteJob(r.Context(), id); err != nil {
+	if err := s.store.DeleteJobOutsideWindow(r.Context(), id, protectedJobCount); err != nil {
+		if errors.Is(err, state.ErrJobLocked) {
+			writeError(w, http.StatusConflict, err)
+			return
+		}
 		if errors.Is(err, state.ErrJobNotFound) {
 			writeError(w, http.StatusNotFound, err)
 			return

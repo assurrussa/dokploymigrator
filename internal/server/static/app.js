@@ -1,4 +1,8 @@
 let currentJob = null;
+let applying = false;
+let jobRequest = 0;
+let scanRequest = 0;
+let planRequest = 0;
 let currentPlan = null;
 let scannedServers = [];
 let selectedPlanID = "";
@@ -28,11 +32,23 @@ const resourceSelectAll = document.querySelector("#resource-select-all");
 
 const messages = {
   ru: {
+    impactButton: "Что будет, если сервер отвалится?",
+    previewButton: "Предпросмотр восстановления",
+    recoveryLog: "Журнал восстановления",
+    recoveryTitle: "Восстановление данных и сервисов",
+    recoveryHint: "Выберите применённое задание. Для предпросмотра используются токен из шага 1 и подтверждение schemaHash из шага 3.",
+    needsToken: "Введите токен администратора в шаге 1 и снова откройте предпросмотр.",
+    invalidResponse: "Неожиданный ответ сервера. Обновите данные.",
+    jobLocked: "Задание защищено",
+    uncertainWrite: "Результат записи не подтверждён. Сверьте привязки в PostgreSQL и журнал задания вручную. Не повторяйте запись.",
+    superseded: "Позже эти ресурсы переносились другим заданием. Восстановление и откат по этому плану закрыты.",
+    applyComplete: "Для нового переноса постройте новый dry-run.",
+    close: "Закрыть",
     eyebrow: "Инструмент восстановления Dokploy",
-    lead: "Безопасно переносит привязки проектов между удаленными серверами и основным локальным Dokploy через dry-run.",
+    lead: "Оцените последствия отказа сервера, перенесите привязки ресурсов и проверьте план восстановления.",
     refresh: "Обновить",
-    scopeTitle: "Текущий scope:",
-    scopeText: "готов перенос метаданных в БД Dokploy. Поиск S3-бэкапов и SSH-команды восстановления есть как низкоуровневые примитивы, но полный мастер восстановления данных еще не подключен к этой странице.",
+    scopeTitle: "Два отдельных подтверждения.",
+    scopeText: "APPLY меняет только привязки в Dokploy. После этого можно проверить доступность резервных копий и план работ. RESTORE запускает восстановление и развёртывание на целевом сервере.",
     stepScan: "Шаг 0",
     serversTitle: "Серверы Dokploy",
     serversHint: "Скан читает таблицу серверов и показывает, сколько переносимых ресурсов сейчас привязано к каждому серверу, включая основной локальный Dokploy с serverId NULL.",
@@ -64,11 +80,11 @@ const messages = {
     sourceHelp: "Сервер или основной локальный Dokploy, к которому сейчас привязаны приложения, compose, базы и домены.",
     targetServer: "Target server ID",
     targetPlaceholder: "serverId или __dokploy_local__",
-    targetHelp: "Рабочий удаленный сервер или основной локальный Dokploy с serverId NULL.",
+    targetHelp: "Выберите удалённый сервер с типом deploy и статусом active или локальный Dokploy.",
     modeLabel: "Режим",
     modeHelp: "Это основной production-режим для мертвого сервера. Плановый перенос зарезервирован для будущей логики и пока скрыт из UI.",
     adminToken: "Admin token",
-    adminHelp: "Нужен для создания dry-run и destructive apply-запросов.",
+    adminHelp: "Нужен для создания плана, переноса привязок и восстановления из истории заданий.",
     buildDryRun: "Построить dry-run",
     stepReview: "Шаг 2",
     reviewTitle: "Проверить план",
@@ -118,9 +134,9 @@ const messages = {
     applyHelpExplicit: "Готово к apply с явным подтверждением schemaHash.",
     applyHelpAllowlist: "Готово к apply через MIGRATOR_SCHEMA_ALLOWLIST на сервере.",
     applyResult: "Результат apply",
-    stepAudit: "Шаг 4",
-    jobsTitle: "История jobs",
-    jobsHint: "История dry-run, apply и rollback jobs из локальной SQLite БД Migrator. Последние 50 записей защищены от удаления.",
+    stepAudit: "Журнал",
+    jobsTitle: "История заданий",
+    jobsHint: "После переноса откройте предпросмотр восстановления. Для уже начатого восстановления доступен журнал шагов. Последние 50 заданий защищены от удаления.",
     jobsEmpty: "История jobs пока пустая.",
     jobsFailed: "Историю jobs не удалось загрузить: {error}",
     jobsPageStatus: "{start}-{end} из {total}",
@@ -138,11 +154,23 @@ const messages = {
     jobColumnActions: "Действия"
   },
   en: {
+    impactButton: "What happens if this server goes down?",
+    previewButton: "Preview recovery",
+    recoveryLog: "Recovery log",
+    recoveryTitle: "Data and service recovery",
+    recoveryHint: "Select an applied job. Preview uses the admin token from step 1 and schemaHash approval from step 3.",
+    needsToken: "Enter the admin token in step 1, then open the preview again.",
+    invalidResponse: "Unexpected server response. Refresh the data.",
+    jobLocked: "Protected job",
+    uncertainWrite: "Write outcome unknown. Check PostgreSQL bindings and the job journal manually. Do not retry.",
+    superseded: "A later job moved resources from this plan. Recovery and rollback are closed for this job.",
+    applyComplete: "Start a new dry-run for another transfer.",
+    close: "Close",
     eyebrow: "Dokploy recovery tool",
-    lead: "Safely retargets project metadata between remote servers and the main local Dokploy server through a dry-run.",
+    lead: "Assess the impact of a server outage, retarget resources and review the recovery plan.",
     refresh: "Refresh",
-    scopeTitle: "Current scope:",
-    scopeText: "Dokploy database metadata retargeting is implemented. S3 backup discovery and SSH restore commands exist as low-level primitives, but the full data restore wizard is not wired into this page yet.",
+    scopeTitle: "Two separate confirmations.",
+    scopeText: "APPLY only changes bindings in Dokploy. You can then check backup availability and review the steps. RESTORE starts recovery and deployment on the target server.",
     stepScan: "Step 0",
     serversTitle: "Dokploy servers",
     serversHint: "Scan reads the server table and shows how many movable resources are currently attached to each server, including the main local Dokploy server with serverId NULL.",
@@ -174,11 +202,11 @@ const messages = {
     sourceHelp: "The server or main local Dokploy source currently attached to applications, compose stacks, databases, and domains.",
     targetServer: "Target server ID",
     targetPlaceholder: "serverId or __dokploy_local__",
-    targetHelp: "The healthy remote server or main local Dokploy server with serverId NULL that should own the selected resources.",
+    targetHelp: "Choose an active remote deploy server or local Dokploy.",
     modeLabel: "Mode",
     modeHelp: "This is the production mode for a dead server. Planned relocation is reserved for future behavior and is hidden from the UI for now.",
     adminToken: "Admin token",
-    adminHelp: "Required for dry-run creation and destructive apply requests.",
+    adminHelp: "Required for planning, applying changes and starting recovery from job history.",
     buildDryRun: "Build dry-run",
     stepReview: "Step 2",
     reviewTitle: "Review plan",
@@ -228,9 +256,9 @@ const messages = {
     applyHelpExplicit: "Ready to apply with explicit schema hash approval.",
     applyHelpAllowlist: "Ready to apply by using MIGRATOR_SCHEMA_ALLOWLIST on the server.",
     applyResult: "Apply result",
-    stepAudit: "Step 4",
+    stepAudit: "Audit",
     jobsTitle: "Job history",
-    jobsHint: "Dry-run, apply, and rollback jobs from the local Migrator SQLite database. The latest 50 records are protected from deletion.",
+    jobsHint: "Preview recovery after a successful apply. Once recovery starts, open the step log here. The latest 50 jobs are protected from deletion.",
     jobsEmpty: "Job history is empty.",
     jobsFailed: "Could not load job history: {error}",
     jobsPageStatus: "{start}-{end} of {total}",
@@ -270,6 +298,8 @@ function applyLanguage(lang) {
   document.querySelector("#lang-ru").classList.toggle("active", currentLang === "ru");
   document.querySelector("#lang-en").classList.toggle("active", currentLang === "en");
   renderServers(scannedServers);
+  renderImpact();
+  renderRecovery();
   if (currentPlan) {
     renderPlan({ job: currentJob, plan: currentPlan });
   } else {
@@ -373,6 +403,12 @@ function renderPlan(body) {
     `
     : escapeHTML(t("planNoRows"));
 
+  const excluded = currentPlan.excludedOtherOrganizations;
+  if (Number.isSafeInteger(excluded) && excluded > 0) {
+    const warning = phrase("Пропущено ресурсов других организаций", "Resources from other organizations skipped");
+    planSummary.insertAdjacentHTML("beforeend", `<div><strong>${warning}</strong> · ${excluded}</div>`);
+  }
+
   setStatus(planStatus, rows.length ? t("statusReady") : t("statusEmpty"), rows.length ? "ok" : "muted");
 
   if (!rows.length) {
@@ -451,7 +487,7 @@ function renderServers(servers) {
   const targetOptions = document.querySelector("#target-server-options");
 
   sourceOptions.innerHTML = scannedServers.map(serverOption).join("");
-  targetOptions.innerHTML = scannedServers.map(serverOption).join("");
+  targetOptions.innerHTML = scannedServers.filter(eligibleTarget).map(serverOption).join("");
 
   if (!scannedServers.length) {
     serversSummary.textContent = t("serversEmpty");
@@ -475,23 +511,30 @@ function renderServers(servers) {
 
   serversBody.innerHTML = scannedServers.map((server) => {
     const name = serverName(server);
-    const targetButton = `<button class="secondary compact" type="button" data-server-target="${escapeHTML(server.id)}">${escapeHTML(t("useTarget"))}</button>`;
+    const targetButton = eligibleTarget(server) ? `<button class="secondary compact" type="button" data-server-target="${escapeHTML(server.id)}">${escapeHTML(t("useTarget"))}</button>` : "";
     return `
     <tr>
       <td>
         <strong>${escapeHTML(name)}</strong>
         <div class="muted-code">${escapeHTML(server.id)}</div>
       </td>
-      <td><span class="status ${serverStatusClass(server.status)}">${escapeHTML(t(`status_${server.status || "unknown"}`))}</span></td>
+      <td><span class="status ${serverStatusClass(server.status)}">${escapeHTML(t(`status_${server.status || "unknown"}`))}</span>
+        <div class="muted-code">serverStatus · ${escapeHTML(server.serverStatus || "—")}</div>
+        <div class="muted-code">serverType · ${escapeHTML(server.serverType || "—")}</div></td>
       <td>${escapeHTML(t("resourcesCount", { count: server.resourceCount ?? 0 }))}</td>
-      <td>${escapeHTML(formatLastSeen(server.lastSeenAt))}</td>
+      <td data-label="${escapeHTML(t("serverColumnLastSeen"))}">${escapeHTML(formatLastSeen(server.lastSeenAt))}</td>
       <td class="row-actions">
         <button class="secondary compact" type="button" data-server-source="${escapeHTML(server.id)}">${escapeHTML(t("useSource"))}</button>
         ${targetButton}
+        <button class="secondary compact" type="button" data-impact="${escapeHTML(server.id)}">${t("impactButton")}</button>
       </td>
     </tr>
   `;
   }).join("");
+}
+
+function eligibleTarget(server) {
+  return server.id === LOCAL_SERVER_ID || (server.serverType === "deploy" && server.serverStatus === "active");
 }
 
 function serverOption(server) {
@@ -522,6 +565,11 @@ function formatLastSeen(value) {
   }).format(date);
 }
 
+function uncertainWrite(job) {
+  return ["apply-retarget-uncertain", "rollback-retarget-uncertain", "apply-unconfirmed"].includes(job?.checkpoint)
+    || (job?.status === "failed" && ["apply-retarget", "rollback-retarget"].includes(job.checkpoint));
+}
+
 function updateApplyState() {
   const allRows = Array.isArray(currentPlan?.rows) ? currentPlan.rows : [];
   const rows = selectedRows();
@@ -529,6 +577,24 @@ function updateApplyState() {
   const approval = schemaHashInput.value.trim();
   const schemaOK = !approval || approval === currentPlan?.schemaHash;
   syncSelectAllControl(allRows);
+  const committed = currentJob && currentJob.status !== "paused";
+  const locked = applying || restoring || committed;
+  resourceSelectAll.disabled ||= locked;
+  resourcesBody.querySelectorAll("input").forEach((input) => { input.disabled = locked; });
+  document.querySelector("#plan-form button").disabled = applying || restoring;
+  sourceServerInput.disabled = targetServerInput.disabled = applying || restoring;
+  confirmationInput.disabled = locked;
+  if (locked) {
+    applyButton.disabled = true;
+    applyHelp.textContent = uncertainWrite(currentJob) ? t("uncertainWrite") :
+      t(committed && currentJob.status !== "running" ? "applyComplete" : "statusRunning");
+    if (committed && currentJob.status !== "succeeded") {
+      setStatus(applyStatus, currentJob.status, jobStatusClass(currentJob.status));
+    } else {
+      setStatus(applyStatus, committed ? t("statusApplied") : t("statusRunning"), committed ? "ok" : "warn");
+    }
+    return;
+  }
 
   if (!currentPlan) {
     applyButton.disabled = true;
@@ -571,6 +637,7 @@ function updateApplyState() {
 }
 
 async function fetchJobs(offset = jobsOffset) {
+  const request = ++jobRequest;
   jobsOffset = Math.max(0, offset);
   try {
     const params = new URLSearchParams({
@@ -578,8 +645,20 @@ async function fetchJobs(offset = jobsOffset) {
       offset: String(jobsOffset)
     });
     const body = await requestJSON(`/api/jobs?${params.toString()}`);
+    if (request !== jobRequest) return;
     renderJobs(body);
+    const updated = currentJobsPage.jobs.find((job) => job.id === currentJob?.id);
+    if (updated && !applying && !restoring) {
+      currentJob = updated;
+      updateApplyState();
+      afterApply.innerHTML = recoveryButton(updated);
+    }
+    if (recoveryView?.mode === "preview") {
+      const active = currentJobsPage.jobs.find((job) => job.id === recoveryView.jobId);
+      if (active && active.checkpoint !== "metadata-retarget-complete") closeRecovery();
+    }
   } catch (err) {
+    if (request !== jobRequest) return;
     jobsOutput.innerHTML = `<div class="summary empty error-box">${escapeHTML(t("jobsFailed", { error: err.message || String(err) }))}</div>`;
   }
 }
@@ -625,20 +704,26 @@ function renderJobs(body) {
         </thead>
         <tbody>
           ${rows.map((job, index) => {
-            const canDelete = page.offset + index >= page.protectedCount;
+            const reserved = job.checkpoint === "recovery-reserved";
+            const uncertain = uncertainWrite(job);
+            const locked = reserved || uncertain || ["running", "pending"].includes(job.status);
+            const canDelete = !locked && page.offset + index >= page.protectedCount;
             return `
             <tr>
               <td><code class="mono-break">${escapeHTML(job.id)}</code></td>
-              <td><span class="status ${jobStatusClass(job.status)}">${escapeHTML(job.status || "")}</span></td>
+              <td data-label="${escapeHTML(t("jobColumnStatus"))}"><span class="status ${reserved ? "muted" : jobStatusClass(job.status)}">${reserved ? "APPLY · " : ""}${escapeHTML(job.status || "")}</span></td>
               <td>${escapeHTML(job.mode || "")}</td>
-              <td><code class="mono-break">${escapeHTML(displayServerID(job.sourceServerId))}</code></td>
-              <td><code class="mono-break">${escapeHTML(displayServerID(job.targetServerId))}</code></td>
-              <td>${escapeHTML(job.checkpoint || "")}</td>
-              <td>${escapeHTML(formatLastSeen(job.updatedAt))}</td>
+              <td data-label="${escapeHTML(t("source"))}"><code class="mono-break">${escapeHTML(displayServerID(job.sourceServerId))}</code></td>
+              <td data-label="${escapeHTML(t("target"))}"><code class="mono-break">${escapeHTML(displayServerID(job.targetServerId))}</code></td>
+              <td data-label="${escapeHTML(t("jobColumnCheckpoint"))}">${escapeHTML(job.checkpoint || "")}
+                ${uncertain ? `<p class="problem">${escapeHTML(t("uncertainWrite"))}</p>` : ""}
+                ${job.checkpoint === "metadata-retarget-superseded" ? `<p>${escapeHTML(t("superseded"))}</p>` : ""}</td>
+              <td data-label="${escapeHTML(t("jobColumnUpdated"))}">${escapeHTML(formatLastSeen(job.updatedAt))}</td>
               <td class="row-actions">
+                ${recoveryButton(job)}
                 ${canDelete
                   ? `<button class="danger compact" type="button" data-job-delete="${escapeHTML(job.id)}">${escapeHTML(t("deleteJob"))}</button>`
-                  : `<span class="muted-code">${escapeHTML(t("deleteProtected"))}</span>`}
+                  : `<span class="muted-code">${escapeHTML(t(locked ? "jobLocked" : "deleteProtected"))}</span>`}
               </td>
             </tr>
           `;
@@ -678,6 +763,7 @@ async function deleteJob(jobID) {
         "X-Migrator-Admin-Token": adminToken()
       }
     });
+    if (recoveryView?.jobId === jobID) closeRecovery();
     const onlyRowOnPage = currentJobsPage?.jobs?.length === 1;
     const nextOffset = onlyRowOnPage ? Math.max(0, jobsOffset - JOBS_PAGE_LIMIT) : jobsOffset;
     await fetchJobs(nextOffset);
@@ -700,10 +786,14 @@ function jobStatusClass(status) {
 }
 
 async function fetchServers() {
+  const request = ++scanRequest;
+  clearImpact();
+  renderServers([]);
   serversSummary.textContent = t("scanRunning");
   serversSummary.className = "summary empty";
   try {
     const body = await requestJSON("/api/servers");
+    if (request !== scanRequest) return;
     if (!Array.isArray(body) || body.length === 0) {
       scannedServers = [];
       serversSummary.textContent = t("scanNone");
@@ -713,6 +803,7 @@ async function fetchServers() {
     }
     renderServers(body);
   } catch (err) {
+    if (request !== scanRequest) return;
     serversSummary.textContent = t("scanFailed", { error: err.message || String(err) });
     serversSummary.className = "summary empty error-box";
   }
@@ -741,14 +832,22 @@ jobsOutput.addEventListener("click", async (event) => {
 });
 
 serversBody.addEventListener("click", (event) => {
+  const impact = event.target.closest("[data-impact]");
+  if (impact) {
+    loadImpact(impact.dataset.impact);
+    return;
+  }
+  if (applying || restoring) return;
   const source = event.target.closest("[data-server-source]");
   if (source) {
     sourceServerInput.value = source.dataset.serverSource;
+    invalidatePlan();
     return;
   }
   const target = event.target.closest("[data-server-target]");
   if (target) {
     targetServerInput.value = target.dataset.serverTarget;
+    invalidatePlan();
   }
 });
 
@@ -773,6 +872,9 @@ resourceSelectAll.addEventListener("change", () => {
 
 document.querySelector("#plan-form").addEventListener("submit", async (event) => {
   event.preventDefault();
+  if (applying || restoring) return;
+  invalidatePlan();
+  const request = planRequest;
   const form = new FormData(event.currentTarget);
   const payload = {
     sourceServerId: String(form.get("sourceServerId") || "").trim(),
@@ -793,9 +895,11 @@ document.querySelector("#plan-form").addEventListener("submit", async (event) =>
       },
       body: JSON.stringify(payload)
     });
+    if (request !== planRequest) return;
     renderPlan(body);
     await fetchJobs(0);
   } catch (err) {
+    if (request !== planRequest) return;
     planOutput.textContent = String(err);
     renderNoPlan();
     setStatus(planStatus, t("statusFailed"), "error");
@@ -809,6 +913,10 @@ document.querySelector("#apply-form").addEventListener("submit", async (event) =
     return;
   }
 
+  applying = true;
+  closeRecovery();
+  clearImpact();
+  updateApplyState();
   applyOutput.textContent = "Applying metadata retarget...";
   setStatus(applyStatus, t("statusApplying"), "warn");
 
@@ -826,16 +934,40 @@ document.querySelector("#apply-form").addEventListener("submit", async (event) =
         confirmationText: confirmationInput.value
       })
     });
+    if (body?.status !== "applied") throw new Error(t("invalidResponse"));
+    currentJob = { ...currentJob, status: "succeeded", checkpoint: "metadata-retarget-complete" };
     applyOutput.textContent = JSON.stringify(body, null, 2);
-    setStatus(applyStatus, t("statusApplied"), "ok");
-    await fetchJobs(0);
+    confirmationInput.value = "";
   } catch (err) {
+    // A dropped response does not establish whether the write committed.
+    // Only a refreshed job can re-enable a pre-commit retry.
+    currentJob = { ...currentJob, status: "unknown", checkpoint: "apply-unconfirmed" };
     applyOutput.textContent = String(err);
-    setStatus(applyStatus, t("statusFailed"), "error");
+    confirmationInput.value = "";
+  } finally {
+    applying = false;
+    updateApplyState();
+    renderRecovery();
+    if (currentJob.status !== "succeeded") setStatus(applyStatus, t("statusFailed"), "error");
+    fetchJobs(0);
   }
 });
 
+function invalidatePlan() {
+  if (applying || restoring) return;
+  planRequest++;
+  renderNoPlan();
+  closeRecovery();
+  confirmationInput.value = "";
+  planOutput.textContent = t("statusNoPlan");
+  applyOutput.textContent = t("statusWaiting");
+}
+
+sourceServerInput.addEventListener("input", invalidatePlan);
+targetServerInput.addEventListener("input", invalidatePlan);
 schemaHashInput.addEventListener("input", updateApplyState);
+schemaHashInput.addEventListener("input", closeRecovery);
+document.querySelector("#admin-token").addEventListener("input", closeRecovery);
 confirmationInput.addEventListener("input", updateApplyState);
 
 applyLanguage(currentLang);

@@ -16,6 +16,7 @@ import (
 	"github.com/assurrussa/dokploymigrator/internal/dokploydb"
 	"github.com/assurrussa/dokploymigrator/internal/jobs"
 	"github.com/assurrussa/dokploymigrator/internal/model"
+	"github.com/assurrussa/dokploymigrator/internal/recovery"
 	"github.com/assurrussa/dokploymigrator/internal/server"
 	"github.com/assurrussa/dokploymigrator/internal/state"
 )
@@ -69,7 +70,7 @@ func serve(ctx context.Context, args []string) error {
 	if *addr != "" {
 		cfg.Addr = *addr
 	}
-	store, manager, cleanup, err := buildRuntime(ctx, cfg, false)
+	store, manager, db, cleanup, err := openRuntime(ctx, cfg, false)
 	if err != nil {
 		return err
 	}
@@ -81,6 +82,14 @@ func serve(ctx context.Context, args []string) error {
 		AdminToken:    cfg.AdminToken,
 		DeadAfter:     cfg.DeadAfter,
 	}, store, manager)
+	if db != nil {
+		engine, loadErr := recovery.New(ctx, db, store, os.Getenv("MIGRATOR_RECOVERY_CONFIG"),
+			cfg.DokployAPIBaseURL, cfg.DokployAPIToken)
+		if loadErr != nil {
+			return loadErr
+		}
+		srv.WithRecovery(engine)
+	}
 	log.Printf("Dokploy Migrator listening on %s", cfg.Addr)
 	return server.ListenAndServe(ctx, cfg.Addr, srv.Handler())
 }
@@ -232,9 +241,16 @@ type planOutput struct {
 }
 
 func buildRuntime(ctx context.Context, cfg config.Config, requireDB bool) (*state.Store, *jobs.Manager, func(), error) {
+	store, manager, _, cleanup, err := openRuntime(ctx, cfg, requireDB)
+	return store, manager, cleanup, err
+}
+
+func openRuntime(ctx context.Context, cfg config.Config, requireDB bool) (
+	*state.Store, *jobs.Manager, *dokploydb.Adapter, func(), error,
+) {
 	store, err := state.Open(ctx, cfg.StatePath)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	cleanup := func() {
 		_ = store.Close()
@@ -242,17 +258,17 @@ func buildRuntime(ctx context.Context, cfg config.Config, requireDB bool) (*stat
 	if err := cfg.RequireDokployDB(); err != nil {
 		if requireDB {
 			cleanup()
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, err
 		}
 		api := jobs.NewAPIClient(cfg.DokployAPIBaseURL, cfg.DokployAPIToken, cfg.HealthPath, cfg.DeployPath)
 		manager := jobs.NewManager(store, nil, api)
 		log.Printf("Dokploy DB is not configured: %v; UI will start, migration actions are disabled", err)
-		return store, manager, cleanup, nil
+		return store, manager, nil, cleanup, nil
 	}
 	db, err := dokploydb.OpenPostgres(cfg.DokployPostgresDSN, cfg.SchemaAllowlist)
 	if err != nil {
 		cleanup()
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	cleanup = func() {
 		_ = db.Close()
@@ -260,7 +276,7 @@ func buildRuntime(ctx context.Context, cfg config.Config, requireDB bool) (*stat
 	}
 	api := jobs.NewAPIClient(cfg.DokployAPIBaseURL, cfg.DokployAPIToken, cfg.HealthPath, cfg.DeployPath)
 	manager := jobs.NewManager(store, db, api)
-	return store, manager, cleanup, nil
+	return store, manager, db, cleanup, nil
 }
 
 func readPlan(path string) (model.MigrationPlan, error) {

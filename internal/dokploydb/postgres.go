@@ -68,12 +68,20 @@ func (a *Adapter) Close() error {
 
 // SchemaFingerprint returns a stable hash of supported Dokploy table columns.
 func (a *Adapter) SchemaFingerprint(ctx context.Context) (string, error) {
-	rows, err := a.db.QueryContext(ctx, `
+	return a.schemaFingerprint(ctx, a.db)
+}
+
+type schemaReader interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+func (a *Adapter) schemaFingerprint(ctx context.Context, db schemaReader) (string, error) {
+	rows, err := db.QueryContext(ctx, `
 		SELECT table_name, column_name, data_type
 		FROM information_schema.columns
 		WHERE table_schema = 'public' AND table_name = ANY($1)
 		ORDER BY table_name, ordinal_position
-	`, a.requiredTables)
+	`, append([]string{"server", "environment", "project"}, a.requiredTables...))
 	if err != nil {
 		return "", fmt.Errorf("query schema fingerprint: %w", err)
 	}
@@ -150,11 +158,18 @@ func (a *Adapter) ListServers(ctx context.Context, deadAfter time.Duration) ([]m
 		return nil, err
 	}
 
+	metadata := func(column string) string {
+		if _, ok := columns[column]; ok {
+			return `COALESCE(` + quoteIdentifier(column) + `::text, '')`
+		}
+		return `''::text`
+	}
+	//nolint:gosec // All column names come from fixed lists and are quoted.
 	query := fmt.Sprintf(
-		`SELECT "serverId"::text, %s, %s, %s FROM "server" ORDER BY 2, 1`,
+		`SELECT "serverId"::text, %s, %s, %s, %s, %s, %s FROM public."server" ORDER BY 2, 1`,
 		nameExpr,
 		statusExpr,
-		lastSeenExpr,
+		lastSeenExpr, metadata("serverStatus"), metadata("serverType"), metadata("organizationId"),
 	)
 	rows, err := a.db.QueryContext(ctx, query)
 	if err != nil {
@@ -168,7 +183,8 @@ func (a *Adapter) ListServers(ctx context.Context, deadAfter time.Duration) ([]m
 		var server model.Server
 		var rawStatus sql.NullString
 		var lastSeen sql.NullTime
-		if err := rows.Scan(&server.ID, &server.Name, &rawStatus, &lastSeen); err != nil {
+		if err := rows.Scan(&server.ID, &server.Name, &rawStatus, &lastSeen,
+			&server.ServerStatus, &server.ServerType, &server.OrganizationID); err != nil {
 			return nil, fmt.Errorf("scan Dokploy server: %w", err)
 		}
 		if server.Name == "" {
@@ -219,7 +235,7 @@ func (a *Adapter) ListServerResources(ctx context.Context, serverID string) ([]m
 		}
 		//nolint:gosec // Table and ID column names come only from supportedTables, which requires expected schema columns first.
 		query := fmt.Sprintf(
-			`SELECT %s::text, COALESCE(%s::text, '') FROM %s WHERE %s ORDER BY %s::text`,
+			`SELECT %s::text, COALESCE(%s::text, '') FROM public.%s WHERE %s ORDER BY %s::text`,
 			quoteIdentifier(table.IDColumn),
 			nameExpr,
 			quoteIdentifier(table.Name),
@@ -246,7 +262,7 @@ func (a *Adapter) resourceCountsByServer(ctx context.Context) (map[string]int, e
 	for _, table := range tables {
 		//nolint:gosec // Table name comes from supportedTables after information_schema verification.
 		query := fmt.Sprintf(
-			`SELECT "serverId"::text, count(*) FROM %s GROUP BY "serverId"`,
+			`SELECT "serverId"::text, count(*) FROM public.%s GROUP BY "serverId"`,
 			quoteIdentifier(table.Name),
 		)
 		rows, err := a.db.QueryContext(ctx, query)
@@ -348,6 +364,9 @@ func (a *Adapter) BuildRetargetPlan(
 			NewServerID: targetServerID,
 		})
 	}
+	if err := a.checkPlan(ctx, &plan, "", planning); err != nil {
+		return model.MigrationPlan{}, err
+	}
 	return plan, nil
 }
 
@@ -357,29 +376,180 @@ func (a *Adapter) ApplyRetargetPlan(
 	plan model.MigrationPlan,
 	schemaHashApproval string,
 ) error {
-	if err := validateRetargetPlanForWrite(plan); err != nil {
-		return err
+	err := a.checkPlan(ctx, &plan, schemaHashApproval, applying)
+	var commitErr commitError
+	if err != nil && !errors.As(err, &commitErr) {
+		return beforeCommitError{err}
 	}
-	hash, err := a.SchemaFingerprint(ctx)
-	if err != nil {
-		return err
-	}
-	if err := validateWriteSchema(hash, plan.SchemaHash, schemaHashApproval, a.allowedHashes); err != nil {
-		return err
-	}
+	return err
+}
 
-	tx, err := a.db.BeginTx(ctx, nil)
+type beforeCommitError struct{ error }
+
+func (e beforeCommitError) BeforeCommit() bool { return true }
+func (e beforeCommitError) Unwrap() error      { return e.error }
+
+type commitError struct{ error }
+
+func (e commitError) Unwrap() error { return e.error }
+
+// ValidateRecovery checks the current schema, destination and post-apply bindings without writing.
+func (a *Adapter) ValidateRecovery(ctx context.Context, plan model.MigrationPlan, approval string) error {
+	return a.checkPlan(ctx, &plan, approval, recovering)
+}
+
+type validationPhase int
+
+const (
+	planning validationPhase = iota
+	applying
+	recovering
+)
+
+func (a *Adapter) checkPlan(ctx context.Context, plan *model.MigrationPlan, approval string, phase validationPhase) error {
+	if phase != planning {
+		if err := validateRetargetPlanForWrite(*plan); err != nil {
+			return err
+		}
+	}
+	tx, err := a.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: phase != applying})
 	if err != nil {
 		return fmt.Errorf("begin retarget transaction: %w", err)
 	}
-	defer func() {
-		_ = tx.Rollback()
-	}()
-
-	for _, row := range plan.Rows {
-		if !isRetargetTable(row.Table) {
-			return fmt.Errorf("table %q is not in retarget allowlist", row.Table)
+	defer func() { _ = tx.Rollback() }()
+	hash, err := a.schemaFingerprint(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if phase == planning {
+		if hash != plan.SchemaHash {
+			return errors.New("schema changed during planning")
 		}
+	} else if err := validateWriteSchema(hash, plan.SchemaHash, approval, a.allowedHashes); err != nil {
+		return err
+	}
+	lock := ""
+	if phase == applying {
+		lock = " FOR SHARE"
+	}
+	org, err := destinationOrganization(ctx, tx, plan.TargetServerID, lock)
+	if err != nil {
+		return err
+	}
+	if err := checkBindings(ctx, tx, plan, phase, org, lock); err != nil {
+		return err
+	}
+	if phase == applying {
+		if err := writeRows(ctx, tx, plan.Rows); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return commitError{fmt.Errorf("commit retarget transaction: %w", err)}
+	}
+	return nil
+}
+
+var errOtherOrganization = errors.New("incompatible organization")
+
+func checkBindings(ctx context.Context, tx *sql.Tx, plan *model.MigrationPlan, phase validationPhase, org, lock string) error {
+	expected := plan.SourceServerID
+	if phase == recovering {
+		expected = plan.TargetServerID
+	}
+	// Only a local dry-run spans organizations. Writes and recovery always require
+	// every reviewed row to match, even if ownership changed after planning.
+	filter := phase == planning && expected == model.LocalServerID
+	var selected []model.PlanRow
+	if filter {
+		selected = make([]model.PlanRow, 0, len(plan.Rows))
+	}
+	for _, row := range plan.Rows {
+		err := validateBinding(ctx, tx, row, expected, org, lock)
+		if filter && errors.Is(err, errOtherOrganization) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if filter {
+			selected = append(selected, row)
+		}
+	}
+	if filter {
+		if len(selected) == 0 && len(plan.Rows) > 0 {
+			return errOtherOrganization
+		}
+		plan.ExcludedOtherOrganizations = len(plan.Rows) - len(selected)
+		plan.Rows = selected
+	}
+	return nil
+}
+
+func destinationOrganization(ctx context.Context, tx *sql.Tx, id, lock string) (string, error) {
+	if id == model.LocalServerID {
+		return "", nil
+	}
+	var server model.Server
+	err := tx.QueryRowContext(ctx, `SELECT "serverType", "serverStatus", "organizationId"
+		FROM public."server" WHERE "serverId" = $1`+lock, id).Scan(
+		&server.ServerType, &server.ServerStatus, &server.OrganizationID)
+	if err != nil {
+		return "", fmt.Errorf("read target server %q: %w", id, err)
+	}
+	if err := validateDestination(server); err != nil {
+		return "", fmt.Errorf("target server %q: %w", id, err)
+	}
+	return server.OrganizationID, nil
+}
+
+func validateDestination(server model.Server) error {
+	if server.ServerType != "deploy" {
+		return errors.New("serverType must be deploy")
+	}
+	if server.ServerStatus != "active" {
+		return errors.New("serverStatus must be active")
+	}
+	if strings.TrimSpace(server.OrganizationID) == "" {
+		return errors.New("missing server organization")
+	}
+	return nil
+}
+
+func validateBinding(ctx context.Context, tx *sql.Tx, row model.PlanRow, expected, org, lock string) error {
+	if !isRetargetTable(row.Table) {
+		return fmt.Errorf("table %q is not in retarget allowlist", row.Table)
+	}
+	idColumn, err := validatedIDColumn(row.Table, row.IDColumn)
+	if err != nil {
+		return err
+	}
+	var serverID any = expected
+	if expected == model.LocalServerID {
+		serverID = nil
+	}
+	//nolint:gosec // Identifiers are allowlisted above and the lock clause is an internal constant.
+	query := fmt.Sprintf(`SELECT p."organizationId"
+		FROM public.%s AS r
+		JOIN public."environment" AS e ON e."environmentId" = r."environmentId"
+		JOIN public."project" AS p ON p."projectId" = e."projectId"
+		WHERE r.%s = $1 AND r."serverId" IS NOT DISTINCT FROM $2%s`,
+		quoteIdentifier(row.Table), quoteIdentifier(idColumn), lock)
+	var resourceOrg string
+	if err := tx.QueryRowContext(ctx, query, row.ID, serverID).Scan(&resourceOrg); err != nil {
+		return fmt.Errorf("verify binding and organization for %s/%s on %s: %w", row.Table, row.ID, expected, err)
+	}
+	if strings.TrimSpace(resourceOrg) == "" {
+		return fmt.Errorf("missing organization for %s/%s", row.Table, row.ID)
+	}
+	if org != "" && org != resourceOrg {
+		return fmt.Errorf("%w for %s/%s", errOtherOrganization, row.Table, row.ID)
+	}
+	return nil
+}
+
+func writeRows(ctx context.Context, tx *sql.Tx, rows []model.PlanRow) error {
+	for _, row := range rows {
 		idColumn, err := validatedIDColumn(row.Table, row.IDColumn)
 		if err != nil {
 			return err
@@ -398,9 +568,6 @@ func (a *Adapter) ApplyRetargetPlan(
 		}
 	}
 
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit retarget transaction: %w", err)
-	}
 	return nil
 }
 
@@ -427,19 +594,19 @@ func retargetSQL(row model.PlanRow, idColumn string) (string, []any) {
 	switch {
 	case row.NewServerID == model.LocalServerID:
 		return fmt.Sprintf(
-			`UPDATE %s SET "serverId" = NULL WHERE %s = $1 AND "serverId" = $2`,
+			`UPDATE public.%s SET "serverId" = NULL WHERE %s = $1 AND "serverId" = $2`,
 			quoteIdentifier(row.Table),
 			quoteIdentifier(idColumn),
 		), []any{row.ID, row.OldServerID}
 	case row.OldServerID == model.LocalServerID:
 		return fmt.Sprintf(
-			`UPDATE %s SET "serverId" = $1 WHERE %s = $2 AND "serverId" IS NULL`,
+			`UPDATE public.%s SET "serverId" = $1 WHERE %s = $2 AND "serverId" IS NULL`,
 			quoteIdentifier(row.Table),
 			quoteIdentifier(idColumn),
 		), []any{row.NewServerID, row.ID}
 	default:
 		return fmt.Sprintf(
-			`UPDATE %s SET "serverId" = $1 WHERE %s = $2 AND "serverId" = $3`,
+			`UPDATE public.%s SET "serverId" = $1 WHERE %s = $2 AND "serverId" = $3`,
 			quoteIdentifier(row.Table),
 			quoteIdentifier(idColumn),
 		), []any{row.NewServerID, row.ID, row.OldServerID}
@@ -569,12 +736,15 @@ func (a *Adapter) supportedTables(ctx context.Context) ([]supportedTable, error)
 		if tableColumns == nil {
 			continue
 		}
+		if _, ok := tableColumns["serverId"]; !ok {
+			if table == string(model.ResourceDomain) {
+				continue
+			}
+			return nil, fmt.Errorf("missing serverId for resource table %s", table)
+		}
 		idColumn, ok := resourceIDColumn(table, tableColumns)
 		if !ok {
-			continue
-		}
-		if _, ok := tableColumns["serverId"]; !ok {
-			continue
+			return nil, fmt.Errorf("unknown ID for resource table %s", table)
 		}
 		_, hasName := tableColumns["name"]
 		out = append(out, supportedTable{Name: table, IDColumn: idColumn, HasName: hasName})
@@ -616,7 +786,6 @@ func classifyServerStatus(
 	switch normalized {
 	case "online",
 		"healthy",
-		"active",
 		"connected",
 		"running",
 		"ready":
@@ -624,7 +793,6 @@ func classifyServerStatus(
 	case "offline",
 		"dead",
 		"failed",
-		"inactive",
 		"disconnected",
 		"error",
 		"unreachable":
