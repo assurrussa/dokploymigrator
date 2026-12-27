@@ -32,3 +32,20 @@
 - Local host access requires the explicit `docker-compose.local.yml` override;
   `MIGRATOR_HTTP_PORT` applies only there and binds to `127.0.0.1`.
 - Existing Dokploy UI port mappings must be removed at deployment as well.
+
+## Recovery and outage analysis for Dokploy v0.32.0
+
+- Baseline a0db4a8 includes the separate plan and apply documentation.
+- The operator can assess one server without changing Dokploy. A scheduled
+  backup, a successful run, a matching S3 object and a tested restoration
+  are distinct evidence. Missing telemetry never means a stateless service.
+- A reviewed dry-run owns one selected apply. SQLite claims exclude concurrent
+  attempts. Only the exact committed selection may be rolled back. An unknown
+  commit outcome requires manual reconciliation.
+- Recovery starts from that applied selection. Require a separate preview,
+  approval and confirmation before external writes. Reserve the job before
+  the first side effect. A failure, cancellation or interrupted process must
+  leave evidence and prevent blind replay or metadata rollback.
+- Check the original partial-selection case, server eligibility, backup and
+  live mount mismatches, failed and partial restores, RU/EN UI and the pinned
+  official Dokploy schema. Use disposable data for all write tests.

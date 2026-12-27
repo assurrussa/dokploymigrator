@@ -3,14 +3,11 @@ set -Eeuo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 COMPOSE_FILE="$ROOT_DIR/e2e/dokploy/docker-compose.yml"
-PROJECT_NAME="${E2E_PROJECT_NAME:-dokploy-migrator-e2e}"
-E2E_POSTGRES_PORT="${E2E_POSTGRES_PORT:-55432}"
-E2E_WORK_DIR="${E2E_WORK_DIR:-$ROOT_DIR/tmp/e2e-dokploy-db}"
+PROJECT_NAME="${E2E_PROJECT_NAME:-dokploy-migrator-e2e}-$$-$RANDOM"
+E2E_POSTGRES_PORT="${E2E_POSTGRES_PORT:-0}"
+E2E_WORK_DIR="${E2E_WORK_DIR:-$ROOT_DIR/tmp/e2e-dokploy-db}/$PROJECT_NAME"
 E2E_SECRET_DIR="$E2E_WORK_DIR/secrets"
-E2E_DOKPLOY_ETC="$E2E_WORK_DIR/etc-dokploy"
-E2E_GO_CACHE="$E2E_WORK_DIR/go-build"
 POSTGRES_PASSWORD="${E2E_POSTGRES_PASSWORD:-dokploy-e2e-password}"
-AUTH_SECRET="${E2E_AUTH_SECRET:-dokploy-e2e-auth-secret}"
 SOURCE_SERVER_ID="${E2E_SOURCE_SERVER_ID:-e2e-dead-server}"
 TARGET_SERVER_ID="${E2E_TARGET_SERVER_ID:-e2e-live-server}"
 PLAN_FILE="$E2E_WORK_DIR/plan.json"
@@ -41,7 +38,6 @@ cleanup() {
 
 compose() {
   E2E_SECRET_DIR="$E2E_SECRET_DIR" \
-  E2E_DOKPLOY_ETC="$E2E_DOKPLOY_ETC" \
   E2E_POSTGRES_PORT="$E2E_POSTGRES_PORT" \
   docker compose -p "$PROJECT_NAME" -f "$COMPOSE_FILE" "$@"
 }
@@ -58,34 +54,8 @@ psql_e2e() {
     "$@"
 }
 
-wait_for_postgres() {
-  log "waiting for PostgreSQL on 127.0.0.1:$E2E_POSTGRES_PORT"
-  for _ in $(seq 1 60); do
-    if psql_e2e -c 'select 1;' >/dev/null 2>&1; then
-      return
-    fi
-    sleep 2
-  done
-  printf 'PostgreSQL did not become ready\n' >&2
-  exit 1
-}
-
-wait_for_dokploy_schema() {
-  log "waiting for Dokploy migrations"
-  for _ in $(seq 1 120); do
-    if psql_e2e -Atc "select to_regclass('public.server') is not null;" 2>/dev/null | grep -qx t; then
-      return
-    fi
-    sleep 2
-  done
-  log "Dokploy logs:"
-  compose logs --tail=200 dokploy || true
-  printf 'Dokploy schema did not appear\n' >&2
-  exit 1
-}
-
 seed_real_schema() {
-  log "seeding Dokploy schema with two servers, one local resource, and movable resources"
+  log "seeding Dokploy servers, resource dependencies and local bindings"
   psql_e2e \
     -v source_server="$SOURCE_SERVER_ID" \
     -v target_server="$TARGET_SERVER_ID" \
@@ -229,22 +199,63 @@ select e2e_insert_minimal('organization', 'id', 'e2e-organization', '', 'e2e org
 select e2e_insert_minimal('project', 'projectId', 'e2e-project', '', 'e2e project', jsonb_build_object('organizationId', 'e2e-organization'));
 select e2e_insert_minimal('environment', 'environmentId', 'e2e-environment', '', 'e2e environment', jsonb_build_object('projectId', 'e2e-project'));
 
-select e2e_insert_minimal('server', 'serverId', :'source_server', '', 'e2e dead server', jsonb_build_object('organizationId', 'e2e-organization'));
-select e2e_insert_minimal('server', 'serverId', :'target_server', '', 'e2e live server', jsonb_build_object('organizationId', 'e2e-organization'));
+select e2e_insert_minimal('server', 'serverId', :'source_server', '', 'e2e dead server', jsonb_build_object('organizationId', 'e2e-organization', 'serverType','deploy','serverStatus','inactive'));
+select e2e_insert_minimal('server', 'serverId', :'target_server', '', 'e2e live server', jsonb_build_object('organizationId', 'e2e-organization', 'serverType','deploy','serverStatus','active'));
 
 select e2e_insert_minimal('application', 'applicationId', 'e2e-application', :'source_server', 'e2e app', jsonb_build_object('environmentId', 'e2e-environment'));
 select e2e_insert_minimal('compose', 'composeId', 'e2e-compose', :'source_server', 'e2e compose', jsonb_build_object('environmentId', 'e2e-environment'));
 select e2e_insert_minimal('compose', 'composeId', :'local_compose_id', :'local_server_sql_marker', 'e2e local compose', jsonb_build_object('environmentId', 'e2e-environment'));
 select e2e_insert_minimal('postgres', 'postgresId', 'e2e-postgres', :'source_server', 'e2e postgres', jsonb_build_object('environmentId', 'e2e-environment'));
 select e2e_insert_minimal('redis', 'redisId', 'e2e-redis', :'source_server', 'e2e redis', jsonb_build_object('environmentId', 'e2e-environment'));
+select e2e_insert_minimal('organization', 'id', 'e2e-foreign', '', 'foreign organization', jsonb_build_object('owner_id','e2e-user'));
+select e2e_insert_minimal('server', 'serverId', 'e2e-build', '', 'active builder',
+  jsonb_build_object('organizationId','e2e-organization','serverType','build','serverStatus','active'));
+select e2e_insert_minimal('server', 'serverId', 'e2e-other', '', 'foreign server',
+  jsonb_build_object('organizationId','e2e-foreign','serverType','deploy','serverStatus','active'));
+select e2e_insert_minimal('domain', 'domainId', 'e2e-domain', '', 'app domain',
+  jsonb_build_object('applicationId','e2e-application','host','app.example.test','path','/','enabled',true));
+select e2e_insert_minimal('domain', 'domainId', 'e2e-api-domain', '', 'app api',
+  jsonb_build_object('applicationId','e2e-application','host','app.example.test','path','/api','enabled',true));
+select e2e_insert_minimal('domain', 'domainId', 'e2e-disabled-domain', '', 'disabled',
+  jsonb_build_object('applicationId','e2e-application','host','app.example.test','path','/disabled','enabled',false));
+select e2e_insert_minimal('mount', 'mountId', 'e2e-mount', '', 'compose mount',
+  jsonb_build_object('composeId','e2e-compose','serviceType','compose','type','volume','volumeName','e2e-data','mountPath','/data'));
+select e2e_insert_minimal('destination', 'destinationId', 'e2e-destination', '', 'test destination',
+  jsonb_build_object('organizationId','e2e-organization'));
+select e2e_insert_minimal('backup', 'backupId', 'e2e-backup', '', 'postgres backup',
+  jsonb_build_object('postgresId','e2e-postgres','databaseType','postgres','destinationId','e2e-destination',
+                     'userId','e2e-user','enabled',true,'database','test'));
+select e2e_insert_minimal('deployment', 'deploymentId', 'e2e-run', :'source_server', 'postgres backup run',
+  jsonb_build_object('backupId','e2e-backup','status','done','finishedAt','2026-02-01T10:11:00Z'));
+select e2e_insert_minimal('backup', 'backupId', 'e2e-panel-backup', '', 'panel backup',
+  jsonb_build_object('databaseType','web-server','destinationId','e2e-destination','userId','e2e-user','enabled',true));
+select e2e_insert_minimal('deployment', 'deploymentId', 'e2e-app-run', :'source_server', 'application deployment',
+  jsonb_build_object('applicationId','e2e-application','status','done','title','e2e requested deployment'));
+select e2e_insert_minimal('deployment', 'deploymentId', 'e2e-app-unrelated', :'source_server', 'another deployment',
+  jsonb_build_object('applicationId','e2e-application','status','error','title','e2e unrelated deployment'));
 SQL
+}
+
+expect_failure() {
+  local expected="$1"
+  shift
+  if "$@" > "$E2E_WORK_DIR/rejected.log" 2>&1 || ! grep -Fq "$expected" "$E2E_WORK_DIR/rejected.log"; then
+    cat "$E2E_WORK_DIR/rejected.log" >&2
+    printf 'expected rejection containing %s\n' "$expected" >&2
+    exit 1
+  fi
+}
+
+check_adapter() {
+  E2E_PHASE="$1" E2E_PLAN="$(cat "$PLAN_FILE")" E2E_DSN="$2" \
+    go test -count=1 -tags=dokploy_e2e -run '^TestDokployDatabase$' -v ./internal/dokploydb | tee "$E2E_WORK_DIR/$1.log"
+  grep -q '^--- PASS: TestDokployDatabase ' "$E2E_WORK_DIR/$1.log"
 }
 
 run_migrator_flow() {
   log "running Migrator CLI plan/apply/rollback"
   local dsn="postgres://dokploy:${POSTGRES_PASSWORD}@127.0.0.1:${E2E_POSTGRES_PORT}/dokploy?sslmode=disable"
   local common_env=(
-    "GOCACHE=$E2E_GO_CACHE"
     "MIGRATOR_BASIC_USER=e2e"
     "MIGRATOR_BASIC_PASSWORD=e2e"
     "MIGRATOR_ADMIN_TOKEN=e2e-token"
@@ -270,6 +281,23 @@ run_migrator_flow() {
     exit 1
   fi
 
+  check_adapter planned "$dsn"
+  psql_e2e -v target_server="$TARGET_SERVER_ID" <<'SQL'
+update "server" set "serverType" = 'build' where "serverId" = :'target_server';
+SQL
+  expect_failure "serverType must be deploy" env "${common_env[@]}" go run ./cmd/dokploy-migrator apply \
+    -job "$job_id" -plan "$PLAN_FILE" -schema-hash-approval "$schema_hash" -confirm APPLY
+  assert_resources_on_server "$SOURCE_SERVER_ID"
+  psql_e2e -v target_server="$TARGET_SERVER_ID" <<'SQL'
+update "server" set "serverType" = 'deploy' where "serverId" = :'target_server';
+update "project" set "organizationId" = 'e2e-foreign' where "projectId" = 'e2e-project';
+SQL
+  expect_failure "incompatible organization" env "${common_env[@]}" go run ./cmd/dokploy-migrator apply \
+    -job "$job_id" -plan "$PLAN_FILE" -schema-hash-approval "$schema_hash" -confirm APPLY
+  assert_resources_on_server "$SOURCE_SERVER_ID"
+  psql_e2e <<'SQL'
+update "project" set "organizationId" = 'e2e-organization' where "projectId" = 'e2e-project';
+SQL
   env "${common_env[@]}" go run ./cmd/dokploy-migrator apply \
     -job "$job_id" \
     -plan "$PLAN_FILE" \
@@ -277,6 +305,20 @@ run_migrator_flow() {
     -confirm APPLY
 
   assert_resources_on_server "$TARGET_SERVER_ID"
+  check_adapter applied "$dsn"
+  psql_e2e -v target_server="$TARGET_SERVER_ID" <<'SQL'
+update "server" set "serverStatus" = 'inactive' where "serverId" = :'target_server';
+SQL
+  check_adapter inactive "$dsn"
+  psql_e2e -v target_server="$TARGET_SERVER_ID" <<'SQL'
+update "server" set "serverStatus" = 'active' where "serverId" = :'target_server';
+SQL
+  expect_failure "serverStatus must be active" env "${common_env[@]}" go run ./cmd/dokploy-migrator rollback \
+    -job "$job_id" -plan "$PLAN_FILE" -schema-hash-approval "$schema_hash"
+  assert_resources_on_server "$TARGET_SERVER_ID"
+  psql_e2e -v source_server="$SOURCE_SERVER_ID" <<'SQL'
+update "server" set "serverStatus" = 'active' where "serverId" = :'source_server';
+SQL
 
   env "${common_env[@]}" go run ./cmd/dokploy-migrator rollback \
     -job "$job_id" \
@@ -290,7 +332,6 @@ run_remote_to_local_migrator_flow() {
   log "running Migrator CLI remote-to-local plan/apply/rollback"
   local dsn="postgres://dokploy:${POSTGRES_PASSWORD}@127.0.0.1:${E2E_POSTGRES_PORT}/dokploy?sslmode=disable"
   local common_env=(
-    "GOCACHE=$E2E_GO_CACHE"
     "MIGRATOR_BASIC_USER=e2e"
     "MIGRATOR_BASIC_PASSWORD=e2e"
     "MIGRATOR_ADMIN_TOKEN=e2e-token"
@@ -343,7 +384,6 @@ run_local_migrator_flow() {
   log "running Migrator CLI local-server plan/apply/rollback"
   local dsn="postgres://dokploy:${POSTGRES_PASSWORD}@127.0.0.1:${E2E_POSTGRES_PORT}/dokploy?sslmode=disable"
   local common_env=(
-    "GOCACHE=$E2E_GO_CACHE"
     "MIGRATOR_BASIC_USER=e2e"
     "MIGRATOR_BASIC_PASSWORD=e2e"
     "MIGRATOR_ADMIN_TOKEN=e2e-token"
@@ -351,6 +391,14 @@ run_local_migrator_flow() {
     "MIGRATOR_STATE_PATH=$E2E_WORK_DIR/migrator-state.sqlite"
   )
 
+  psql_e2e -v local_server_sql_marker="$LOCAL_SERVER_SQL_MARKER" <<'SQL'
+select e2e_insert_minimal('project', 'projectId', 'e2e-foreign-project', '', 'foreign project',
+  jsonb_build_object('organizationId','e2e-foreign'));
+select e2e_insert_minimal('environment', 'environmentId', 'e2e-foreign-environment', '', 'foreign environment',
+  jsonb_build_object('projectId','e2e-foreign-project'));
+select e2e_insert_minimal('compose', 'composeId', 'e2e-foreign-compose', :'local_server_sql_marker', 'foreign compose',
+  jsonb_build_object('environmentId','e2e-foreign-environment'));
+SQL
   env "${common_env[@]}" go run ./cmd/dokploy-migrator plan \
     -source "$LOCAL_SERVER_ID" \
     -target "$TARGET_SERVER_ID" \
@@ -363,13 +411,14 @@ run_local_migrator_flow() {
   schema_hash="$(jq -r '.plan.schemaHash' "$LOCAL_PLAN_FILE")"
   row_count="$(jq -r '.plan.rows | length' "$LOCAL_PLAN_FILE")"
 
-  if [ "$row_count" -lt 1 ]; then
+  if [ "$row_count" -ne 1 ]; then
     jq . "$LOCAL_PLAN_FILE"
-    printf 'expected at least 1 local-server plan row, got %s\n' "$row_count" >&2
+    printf 'expected exactly 1 local-server plan row, got %s\n' "$row_count" >&2
     exit 1
   fi
   if ! jq -e --arg id "$LOCAL_COMPOSE_ID" --arg local "$LOCAL_SERVER_ID" \
-    '.plan.rows[] | select(.table == "compose" and .id == $id and .oldServerId == $local)' \
+    '.plan.excludedOtherOrganizations == 1 and
+      (.plan.rows[0] | .table == "compose" and .id == $id and .oldServerId == $local)' \
     "$LOCAL_PLAN_FILE" >/dev/null; then
     jq . "$LOCAL_PLAN_FILE"
     printf 'expected local compose row %s in plan\n' "$LOCAL_COMPOSE_ID" >&2
@@ -383,6 +432,7 @@ run_local_migrator_flow() {
     -confirm APPLY
 
   assert_local_compose_on_server "$TARGET_SERVER_ID"
+  assert_foreign_compose_unassigned
 
   env "${common_env[@]}" go run ./cmd/dokploy-migrator rollback \
     -job "$job_id" \
@@ -390,6 +440,13 @@ run_local_migrator_flow() {
     -schema-hash-approval "$schema_hash"
 
   assert_local_compose_unassigned
+  assert_foreign_compose_unassigned
+}
+
+assert_foreign_compose_unassigned() {
+  psql_e2e -At <<'SQL' | grep -qx 1
+select count(*) from "compose" where "composeId" = 'e2e-foreign-compose' and "serverId" is null;
+SQL
 }
 
 assert_resources_on_server() {
@@ -481,16 +538,22 @@ main() {
   need jq
 
   cd "$ROOT_DIR"
-  mkdir -p "$E2E_SECRET_DIR" "$E2E_DOKPLOY_ETC" "$E2E_GO_CACHE"
+  umask 077
+  unset MIGRATOR_SCHEMA_ALLOWLIST DOKPLOY_API_BASE_URL DOKPLOY_API_TOKEN
+  mkdir -p "$E2E_SECRET_DIR"
   printf '%s' "$POSTGRES_PASSWORD" >"$E2E_SECRET_DIR/postgres_password"
-  printf '%s' "$AUTH_SECRET" >"$E2E_SECRET_DIR/dokploy_auth_secret"
 
   trap cleanup EXIT
 
   log "starting official Dokploy stack for database e2e"
-  compose up -d
-  wait_for_postgres
-  wait_for_dokploy_schema
+  log "project $PROJECT_NAME, work dir $E2E_WORK_DIR"
+  compose up -d --wait dokploy-postgres
+  compose run --rm --no-deps -T dokploy
+  local published
+  published="$(compose port dokploy-postgres 5432)"
+  E2E_POSTGRES_PORT="${published##*:}"
+  [[ "$published" =~ ^127\.0\.0\.1:[1-9][0-9]*$ ]] || exit 1
+  log "PostgreSQL on $published"
   seed_real_schema
   run_migrator_flow
   run_remote_to_local_migrator_flow

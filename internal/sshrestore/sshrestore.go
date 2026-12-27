@@ -18,11 +18,12 @@ const defaultRestoreImage = "alpine:3.23.5"
 
 // Config describes SSH access to a target server.
 type Config struct {
-	Host       string
-	Port       string
-	User       string
-	PrivateKey []byte
-	Timeout    time.Duration
+	Host            string
+	Port            string
+	User            string
+	PrivateKey      []byte
+	HostFingerprint string
+	Timeout         time.Duration
 }
 
 // Executor runs restore commands on a target server.
@@ -32,6 +33,9 @@ type Executor struct {
 
 // Dial connects to the target server.
 func Dial(ctx context.Context, cfg Config) (*Executor, error) {
+	if cfg.HostFingerprint == "" {
+		return nil, errors.New("pinned SSH fingerprint required")
+	}
 	if cfg.Host == "" || cfg.User == "" {
 		return nil, errors.New("ssh host and user are required")
 	}
@@ -48,19 +52,33 @@ func Dial(ctx context.Context, cfg Config) (*Executor, error) {
 	sshConfig := &ssh.ClientConfig{
 		User: cfg.User,
 		Auth: []ssh.AuthMethod{ssh.PublicKeys(signer)},
-		//nolint:gosec // v1 supports emergency restore against unmanaged hosts; host key pinning is planned config.
-		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
-		Timeout:         cfg.Timeout,
+		HostKeyCallback: func(_ string, _ net.Addr, key ssh.PublicKey) error {
+			if ssh.FingerprintSHA256(key) != cfg.HostFingerprint {
+				return errors.New("SSH host key mismatch")
+			}
+			return nil
+		},
+		Timeout: cfg.Timeout,
 	}
 	dialer := net.Dialer{Timeout: cfg.Timeout}
 	conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(cfg.Host, cfg.Port))
 	if err != nil {
 		return nil, fmt.Errorf("dial ssh: %w", err)
 	}
+	if err = conn.SetDeadline(time.Now().Add(cfg.Timeout)); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
 	clientConn, chans, reqs, err := ssh.NewClientConn(conn, net.JoinHostPort(cfg.Host, cfg.Port), sshConfig)
 	if err != nil {
 		_ = conn.Close()
 		return nil, fmt.Errorf("handshake ssh: %w", err)
+	}
+	if err = conn.SetDeadline(time.Time{}); err != nil {
+		_ = conn.Close()
+		return nil, err
 	}
 	return &Executor{client: ssh.NewClient(clientConn, chans, reqs)}, nil
 }

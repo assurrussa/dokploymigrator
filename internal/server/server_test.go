@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -139,6 +140,46 @@ func TestDeleteJobRejectsLatestFifty(t *testing.T) {
 	}
 	if _, err := store.GetJob(ctx, "job-54"); err != nil {
 		t.Fatalf("protected job was deleted: %v", err)
+	}
+}
+
+func TestDeleteJobRejectsLockedJobsOutsideHistoryWindow(t *testing.T) {
+	ctx := t.Context()
+	store := openTestStore(t, ctx)
+	defer store.Close()
+	srv := New(Config{BasicUser: "u", BasicPassword: "p", AdminToken: "t"}, store, nil)
+	locked := []state.Job{
+		{ID: "busy", Status: state.JobRunning},
+		{ID: "reserved", Status: state.JobSucceeded, Checkpoint: "recovery-reserved"},
+		{ID: "uncertain-apply", Status: state.JobFailed, Checkpoint: "apply-retarget-uncertain"},
+		{ID: "uncertain-rollback", Status: state.JobFailed, Checkpoint: "rollback-retarget-uncertain"},
+		{ID: "legacy-apply", Status: state.JobFailed, Checkpoint: "apply-retarget"},
+		{ID: "legacy-rollback", Status: state.JobFailed, Checkpoint: "rollback-retarget"},
+	}
+	for _, job := range locked {
+		if err := store.CreateJob(ctx, job); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.AppendEvent(ctx, job.ID, "info", "write intent", nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seedJobs(t, ctx, store)
+	for _, job := range locked {
+		req := httptest.NewRequestWithContext(ctx, http.MethodDelete, "/api/jobs/"+job.ID, nil)
+		req.SetBasicAuth("u", "p")
+		req.Header.Set("X-Migrator-Admin-Token", "t")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), state.ErrJobLocked.Error()) {
+			t.Fatalf("%s: expected lock conflict, got %d %s", job.ID, rec.Code, rec.Body.String())
+		}
+		if _, err := store.GetJob(ctx, job.ID); err != nil {
+			t.Fatalf("locked job was deleted: %v", err)
+		}
+		if events, err := store.ListEvents(ctx, job.ID); err != nil || len(events) != 1 || events[0].Message != "write intent" {
+			t.Fatalf("locked job history missing: %v, %v", events, err)
+		}
 	}
 }
 

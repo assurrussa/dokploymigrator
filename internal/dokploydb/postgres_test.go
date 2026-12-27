@@ -3,6 +3,7 @@ package dokploydb
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -14,6 +15,9 @@ import (
 )
 
 const (
+	testActive         = "active"
+	testBuild          = "build"
+	testInactive       = "inactive"
 	testAppID          = "app-1"
 	testComposeID      = "compose-1"
 	testPlanID         = "plan-1"
@@ -114,6 +118,8 @@ func TestClassifyServerStatusFromRawStatus(t *testing.T) {
 		want model.ServerStatus
 	}{
 		{raw: "online", want: model.ServerOnline},
+		{raw: testActive, want: model.ServerUnknown},
+		{raw: testInactive, want: model.ServerUnknown},
 		{raw: "connected", want: model.ServerOnline},
 		{raw: "offline", want: model.ServerOffline},
 		{raw: "unreachable", want: model.ServerOffline},
@@ -344,5 +350,86 @@ func TestRetargetSQLToLocalServerSetsServerIDNull(t *testing.T) {
 	}
 	if len(args) != 2 || args[0] != testComposeID || args[1] != testTargetServerID {
 		t.Fatalf("retargetSQL() args = %#v, want resource ID and old server", args)
+	}
+}
+
+func TestValidateDestination(t *testing.T) {
+	valid := model.Server{ServerType: "deploy", ServerStatus: testActive, OrganizationID: "org", Status: model.ServerUnknown}
+	if err := validateDestination(valid); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		field  string
+		change func(*model.Server)
+	}{
+		{testBuild, func(s *model.Server) { s.ServerType = testBuild }},
+		{"missing type", func(s *model.Server) { s.ServerType = "" }},
+		{testInactive, func(s *model.Server) { s.ServerStatus = testInactive; s.Status = model.ServerOnline }},
+		{"missing status", func(s *model.Server) { s.ServerStatus = "" }},
+		{"unknown status", func(s *model.Server) { s.ServerStatus = "ready" }},
+		{"empty organization", func(s *model.Server) { s.OrganizationID = " " }},
+	} {
+		server := valid
+		tc.change(&server)
+		if err := validateDestination(server); err == nil {
+			t.Errorf("accepted %s", tc.field)
+		}
+	}
+}
+
+func TestApplyInvalidPlanFailsBeforeCommit(t *testing.T) {
+	a := &Adapter{}
+	var marker interface{ BeforeCommit() bool }
+	err := a.ApplyRetargetPlan(t.Context(), model.MigrationPlan{}, "")
+	if !errors.As(err, &marker) || !marker.BeforeCommit() {
+		t.Fatalf("expected pre-commit rejection, got %v", err)
+	}
+	if errors.As(commitError{sql.ErrTxDone}, &marker) {
+		t.Fatal("commit error cannot be safely retried")
+	}
+}
+
+func TestMixedLocalPlanRequiresKnownOrganizations(t *testing.T) {
+	ctx := t.Context()
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	_, err = tx.ExecContext(ctx, `
+ ATTACH DATABASE ':memory:' AS public;
+ CREATE TABLE public.project(projectId TEXT,organizationId TEXT);
+ CREATE TABLE public.environment(environmentId TEXT,projectId TEXT);
+ CREATE TABLE public.compose(composeId TEXT,environmentId TEXT,serverId TEXT);
+ INSERT INTO public.project VALUES ('p1','own'),('p2','foreign'),('p3',''),('p4',NULL);
+ INSERT INTO public.environment VALUES ('e1','p1'),('e2','p2'),('e3','p3'),('e4','p4');
+ INSERT INTO public.compose VALUES ('a','e1',NULL),('b','e2',NULL),('c','e3',NULL),('d','e4',NULL),('e','unknown',NULL);`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	row := func(id string) model.PlanRow {
+		return model.PlanRow{ID: id, Table: "compose", IDColumn: composeIDColumn}
+	}
+	plan := model.MigrationPlan{SourceServerID: model.LocalServerID, TargetServerID: testTargetServerID}
+	for _, id := range []string{"c", "d", "e"} {
+		plan.Rows = []model.PlanRow{row("a"), row(id)}
+		if err := checkBindings(ctx, tx, &plan, planning, "own", ""); err == nil || errors.Is(err, errOtherOrganization) {
+			t.Fatalf("missing organization for %s should fail planning: %v", id, err)
+		}
+	}
+	plan.Rows = []model.PlanRow{row("b"), row("a")}
+	if err := checkBindings(ctx, tx, &plan, applying, "own", ""); !errors.Is(err, errOtherOrganization) {
+		t.Fatalf("mixed local write should fail: %v", err)
+	}
+	if err := checkBindings(ctx, tx, &plan, planning, "own", ""); err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.Rows) != 1 || plan.Rows[0].ID != "a" || plan.ExcludedOtherOrganizations != 1 {
+		t.Fatalf("filtered plan: %+v", plan)
 	}
 }

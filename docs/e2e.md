@@ -1,64 +1,64 @@
-# End-to-End Tests
+# Database end-to-end tests
 
-Dokploy Migrator has a heavy e2e path that checks the Migrator against a PostgreSQL database migrated by the official Dokploy container.
+Run `make e2e-db` with Docker Compose v2, Go and `jq`. Docker needs access to
+`postgres:16` and `dokploy/dokploy:v0.32.0` if the images are missing.
+This check runs separately from `make test`.
 
-## Why This Exists
+The script unsets the Dokploy API URL and token to prevent external health checks.
+It starts a fresh PostgreSQL instance and runs the official Dokploy
+image once with its bundled Drizzle migrator and migration files. It waits for
+the migration process to exit successfully before inserting fixtures.
+The container has no Docker socket or host Docker configuration. The test
+requires no Swarm, Redis, Dokploy login or production connection.
 
-Unit tests protect our code paths, but they do not prove that current Dokploy database schema still matches our adapter assumptions. The e2e test starts Dokploy, lets it create/migrate its database, seeds a recovery scenario into that real schema, and runs:
-
-```text
-plan -> apply -> verify -> rollback -> verify
-```
-
-## Requirements
-
-- Docker with Compose v2
-- Go
-- `jq`
-- Internet access to pull `dokploy/dokploy`, `postgres:16`, and `redis:7`
-
-This test is intentionally not part of `make test`. It is slower and requires Docker.
-
-## Run
+Each run gets its own Compose project, working directory under
+`tmp/e2e-dokploy-db/` and loopback-only PostgreSQL port. The script prints
+the names and address. To use a fixed port, retain the test database for
+inspection, or probe a different release, run one of the following commands.
 
 ```sh
-make e2e-db
-```
-
-Useful overrides:
-
-```sh
-DOKPLOY_VERSION=v0.29.8 make e2e-db
 E2E_POSTGRES_PORT=55433 make e2e-db
 E2E_KEEP=1 make e2e-db
+DOKPLOY_VERSION=latest make e2e-db
 ```
 
-By default the test uses `dokploy/dokploy:latest` so schema drift is caught early. Set `DOKPLOY_VERSION` only when you need to reproduce a failure against a specific Dokploy release.
+By default the script removes the containers, network and database volume
+on exit. After using `E2E_KEEP=1`, substitute the printed project name below
+to remove that run.
 
-`E2E_KEEP=1` leaves the Compose project running for inspection.
+```sh
+docker compose -p '<project>' -f e2e/dokploy/docker-compose.yml down -v
+```
 
-## What It Starts
+## Coverage
 
-The Compose stack in `e2e/dokploy/docker-compose.yml` starts:
+- The CLI plans, applies and rolls back application, Compose, PostgreSQL and
+  Redis metadata, including both directions of the local `serverId IS NULL`
+  mapping. Writes use the reviewed schema hash and apply uses `-confirm APPLY`.
+- A mixed-organization local source keeps only resources from the target
+  organization. The test verifies the excluded count and checks that the
+  foreign Compose resource remains local through apply and rollback.
+- Server discovery exposes Dokploy role, administrative status and organization.
+  An active deploy server can receive resources even when reachability is
+  unknown. Missing, inactive, build-only and foreign targets fail planning.
+- Changing a target to a builder or transferring the project to another
+  organization after planning blocks apply and leaves bindings unchanged.
+  Rollback fails while the original source is inactive and succeeds after
+  reactivation.
+- The tagged Go test reads the real inventory before and after apply. It
+  checks an application domain, a Compose volume, a PostgreSQL backup with
+  successful deployment history, Redis, the local panel backup and
+  title-specific application deployment results. It also checks recovery approval,
+  post-apply bindings and target deactivation.
 
-- `postgres:16`
-- `redis:7`
-- `dokploy/dokploy:${DOKPLOY_VERSION:-latest}`
+The suite exercises the adapter and CLI. It does not exercise Dokploy's UI,
+probe hosts, fetch backup objects, restore data or redeploy services.
 
-The Dokploy container is used to create/migrate the real Dokploy PostgreSQL schema. The test then inserts two servers and four resources into that schema using dynamic SQL that respects current required columns.
+## Local recovery commands
 
-## What It Verifies
-
-- Our adapter can build a plan from the real migrated schema.
-- At least application, compose, postgres, and redis resources are discovered.
-- Apply moves those rows to the target server.
-- Rollback moves those rows back to the source server.
-- A second flow moves remote-server rows to `__dokploy_local__`, verifies
-  `serverId IS NULL`, and rolls them back to the original remote server.
-- The existing local-source flow still verifies `__dokploy_local__ -> remote -> rollback`.
-- CLI apply still requires explicit `-confirm APPLY`.
-- CLI apply and rollback accept explicit `-schema-hash-approval`; the env allowlist remains only a fallback path.
-
-## Full Dokploy UI/API E2E
-
-A future deeper test can automate Dokploy onboarding and create resources through Dokploy API/UI. That requires more host assumptions: Linux, Docker Swarm, Docker socket access, free ports, and stable Dokploy auth bootstrap. The current `e2e-db` layer gives the highest value for this project today: it catches real schema drift without making normal CI depend on a full Dokploy installation.
+Run `go test -tags=recovery_e2e -count=1 -v -run '^TestDockerRecovery$' ./internal/recovery`
+on Docker Desktop with the local `desktop-linux` Unix socket. The test uses
+`alpine:3.23.5` and `postgres:16` without external container networking, SSH or
+Swarm. It restores a tar fixture and a custom PostgreSQL dump, rejects repeat
+imports, checks the stored values and verifies runtime mounts. Cleanup targets
+only containers and a volume labeled for that run.

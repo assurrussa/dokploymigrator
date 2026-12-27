@@ -18,8 +18,12 @@ type Store struct {
 	db *sql.DB
 }
 
-// ErrJobNotFound is returned when a durable job ID does not exist.
-var ErrJobNotFound = errors.New("job not found")
+var (
+	// ErrJobNotFound is returned when a durable job ID does not exist.
+	ErrJobNotFound = errors.New("job not found")
+	// ErrJobLocked protects recent jobs, active jobs and unresolved writes from deletion.
+	ErrJobLocked = errors.New("job is recent, active, reserved for recovery or pending reconciliation")
+)
 
 // JobStatus is a durable migration lifecycle state.
 type JobStatus string
@@ -34,6 +38,7 @@ const (
 )
 
 const (
+	newestJobs       = ` ORDER BY rtrim(updated_at, 'Z') DESC, id DESC LIMIT ?`
 	selectJobColumns = `SELECT id, source_server_id, target_server_id, mode, status, checkpoint, created_at, updated_at`
 	defaultJobLimit  = 50
 	selectEventsSQL  = `SELECT id, job_id, level, message, payload, created_at
@@ -93,6 +98,7 @@ func (s *Store) Close() error {
 func (s *Store) migrate(ctx context.Context) error {
 	statements := []string{
 		`PRAGMA foreign_keys = ON`,
+		`PRAGMA busy_timeout = 5000`,
 		`PRAGMA journal_mode = WAL`,
 		`CREATE TABLE IF NOT EXISTS jobs (
 			id TEXT PRIMARY KEY,
@@ -113,6 +119,17 @@ func (s *Store) migrate(ctx context.Context) error {
 			created_at TEXT NOT NULL,
 			FOREIGN KEY(job_id) REFERENCES jobs(id)
 		)`,
+		`CREATE TABLE IF NOT EXISTS applied_plans (
+			job_id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+			plan TEXT NOT NULL
+		)`,
+		`CREATE TABLE IF NOT EXISTS resource_claims (
+			resource_table TEXT NOT NULL,
+			resource_id TEXT NOT NULL,
+			job_id TEXT NOT NULL REFERENCES jobs(id),
+			PRIMARY KEY(resource_table, resource_id)
+		)`,
+		`CREATE INDEX IF NOT EXISTS resource_claims_job ON resource_claims(job_id)`,
 		`CREATE TABLE IF NOT EXISTS reports (
 			job_id TEXT PRIMARY KEY,
 			json_report TEXT NOT NULL,
@@ -151,10 +168,10 @@ func (s *Store) CreateJob(ctx context.Context, job Job) error {
 	return nil
 }
 
-// UpdateJob sets job status and checkpoint.
+// UpdateJob advances a pending job. Retarget transitions use dedicated conditional writes.
 func (s *Store) UpdateJob(ctx context.Context, id string, status JobStatus, checkpoint string) error {
-	result, err := s.db.ExecContext(ctx, `UPDATE jobs SET status = ?, checkpoint = ?, updated_at = ? WHERE id = ?`,
-		status, checkpoint, formatTime(time.Now().UTC()), id)
+	result, err := s.db.ExecContext(ctx, `UPDATE jobs SET status = ?, checkpoint = ?, updated_at = ?
+		WHERE id = ? AND status = ?`, status, checkpoint, formatTime(time.Now().UTC()), id, JobPending)
 	if err != nil {
 		return fmt.Errorf("update job %s: %w", id, err)
 	}
@@ -163,7 +180,10 @@ func (s *Store) UpdateJob(ctx context.Context, id string, status JobStatus, chec
 		return fmt.Errorf("update job %s rows affected: %w", id, err)
 	}
 	if affected == 0 {
-		return fmt.Errorf("%w: %s", ErrJobNotFound, id)
+		if _, err := s.GetJob(ctx, id); err != nil {
+			return err
+		}
+		return fmt.Errorf("job %s is no longer pending", id)
 	}
 	return nil
 }
@@ -197,9 +217,11 @@ func (s *Store) ListJobsPage(ctx context.Context, limit int, offset int) ([]Job,
 	if offset < 0 {
 		offset = 0
 	}
+	// UTC RFC3339Nano omits trailing fractional zeros. A final 'Z' sorts
+	// ahead of digits and would protect the wrong job on a shared prefix.
 	rows, err := s.db.QueryContext(
 		ctx,
-		selectJobColumns+` FROM jobs ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?`,
+		selectJobColumns+` FROM jobs`+newestJobs+` OFFSET ?`,
 		limit,
 		offset,
 	)
@@ -249,6 +271,12 @@ func (s *Store) ProtectedJobIDs(ctx context.Context, limit int) (map[string]stru
 
 // DeleteJob deletes a job and its Migrator-owned audit artifacts.
 func (s *Store) DeleteJob(ctx context.Context, id string) error {
+	return s.DeleteJobOutsideWindow(ctx, id, 0)
+}
+
+// DeleteJobOutsideWindow checks the retention window under the same SQLite
+// write lock that protects deletion of the job, its report and its events.
+func (s *Store) DeleteJobOutsideWindow(ctx context.Context, id string, protectedCount int) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin delete job %s: %w", id, err)
@@ -263,7 +291,15 @@ func (s *Store) DeleteJob(ctx context.Context, id string) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM events WHERE job_id = ?`, id); err != nil {
 		return fmt.Errorf("delete job %s events: %w", id, err)
 	}
-	result, err := tx.ExecContext(ctx, `DELETE FROM jobs WHERE id = ?`, id)
+	// Older versions used the in-progress checkpoint for failed writes,
+	// including uncertain commits, without storing a resource claim.
+	result, err := tx.ExecContext(ctx, `DELETE FROM jobs WHERE id = ?
+		AND status NOT IN (?, ?) AND checkpoint NOT IN (?, ?, ?)
+		AND NOT (status = ? AND checkpoint IN (?, ?))
+		AND NOT EXISTS (SELECT 1 FROM resource_claims WHERE job_id = ?)
+		AND id NOT IN (SELECT id FROM jobs`+newestJobs+`)`,
+		id, JobPending, JobRunning, recoveryReserved, applyUncertain, rollbackUncertain,
+		JobFailed, applyRunning, rollbackRunning, id, protectedCount)
 	if err != nil {
 		return fmt.Errorf("delete job %s: %w", id, err)
 	}
@@ -272,6 +308,13 @@ func (s *Store) DeleteJob(ctx context.Context, id string) error {
 		return fmt.Errorf("delete job %s rows affected: %w", id, err)
 	}
 	if affected == 0 {
+		var exists bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM jobs WHERE id = ?)`, id).Scan(&exists); err != nil {
+			return fmt.Errorf("check job %s: %w", id, err)
+		}
+		if exists {
+			return fmt.Errorf("%w: %s", ErrJobLocked, id)
+		}
 		return fmt.Errorf("%w: %s", ErrJobNotFound, id)
 	}
 	if err := tx.Commit(); err != nil {

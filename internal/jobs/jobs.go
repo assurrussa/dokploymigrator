@@ -18,7 +18,6 @@ const (
 	applyConfirmationText = "APPLY"
 	dryRunPlanReadyEvent  = "dry-run plan ready"
 	eventErrorKey         = "error"
-	eventRowsKey          = "rows"
 )
 
 var (
@@ -231,40 +230,20 @@ func (m *Manager) Apply(ctx context.Context, jobID string, plan model.MigrationP
 	if err := m.validateJobPlan(ctx, jobID, plan); err != nil {
 		return err
 	}
-	if err := m.store.UpdateJob(ctx, jobID, state.JobRunning, "apply-retarget"); err != nil {
-		return err
-	}
-	if err := m.store.AppendEvent(
-		ctx,
-		jobID,
-		"info",
-		"applying metadata retarget",
-		map[string]int{eventRowsKey: len(plan.Rows)},
-	); err != nil {
-		return err
-	}
-	if err := m.db.ApplyRetargetPlan(ctx, plan, opts.SchemaHashApproval); err != nil {
-		_ = m.store.UpdateJob(ctx, jobID, state.JobFailed, "apply-retarget")
-		_ = m.store.AppendEvent(
-			ctx,
-			jobID,
-			"error",
-			"metadata retarget failed",
-			map[string]string{eventErrorKey: err.Error()},
-		)
-		return err
-	}
 	reportJSON, reportMarkdown, err := buildReport(jobID, plan, "metadata retarget applied")
 	if err != nil {
 		return err
 	}
-	if err := m.store.SaveReport(ctx, jobID, reportJSON, reportMarkdown); err != nil {
+	if err := m.store.BeginApply(ctx, jobID, plan); err != nil {
 		return err
 	}
-	if err := m.store.AppendEvent(ctx, jobID, "info", "report saved", map[string]string{}); err != nil {
-		return err
+	if err := m.db.ApplyRetargetPlan(ctx, plan, opts.SchemaHashApproval); err != nil {
+		return m.failRetarget(ctx, jobID, false, err)
 	}
-	return m.store.UpdateJob(ctx, jobID, state.JobSucceeded, "metadata-retarget-complete")
+	if err := m.store.FinishApply(context.WithoutCancel(ctx), jobID, plan, reportJSON, reportMarkdown); err != nil {
+		return fmt.Errorf("PostgreSQL apply committed for job %s, verify bindings manually before further writes: %w", jobID, err)
+	}
+	return nil
 }
 
 // Rollback reverses metadata changes from a reviewed plan.
@@ -280,39 +259,39 @@ func (m *Manager) Rollback(
 	if err := m.validateJobPlan(ctx, jobID, plan); err != nil {
 		return err
 	}
-	if err := m.store.UpdateJob(ctx, jobID, state.JobRunning, "rollback-retarget"); err != nil {
+	applied, err := m.store.AppliedPlan(ctx, jobID)
+	if err != nil {
 		return err
 	}
-	if err := m.store.AppendEvent(
-		ctx,
-		jobID,
-		"info",
-		"applying metadata rollback",
-		map[string]int{eventRowsKey: len(plan.Rows)},
-	); err != nil {
+	if applied.ID != plan.ID || len(applied.Rows) != len(plan.Rows) {
+		return errors.New("rollback requires exactly the rows applied by this job")
+	}
+	if err := validatePlanSubset(applied, plan); err != nil {
+		return fmt.Errorf("rollback does not match applied rows: %w", err)
+	}
+	if err := m.store.BeginRollback(ctx, jobID, applied); err != nil {
 		return err
 	}
-	if err := m.db.RollbackRetargetPlan(ctx, plan, opts.SchemaHashApproval); err != nil {
-		_ = m.store.UpdateJob(ctx, jobID, state.JobFailed, "rollback-retarget")
-		_ = m.store.AppendEvent(
-			ctx,
-			jobID,
-			"error",
-			"metadata rollback failed",
-			map[string]string{eventErrorKey: err.Error()},
-		)
-		return err
+	if err := m.db.RollbackRetargetPlan(ctx, applied, opts.SchemaHashApproval); err != nil {
+		return m.failRetarget(ctx, jobID, true, err)
 	}
-	if err := m.store.AppendEvent(
-		ctx,
-		jobID,
-		"info",
-		"metadata rollback applied",
-		map[string]int{eventRowsKey: len(plan.Rows)},
-	); err != nil {
-		return err
+	if err := m.store.FinishRollback(context.WithoutCancel(ctx), jobID, len(applied.Rows)); err != nil {
+		return fmt.Errorf("PostgreSQL rollback committed for job %s, verify bindings manually before further writes: %w", jobID, err)
 	}
-	return m.store.UpdateJob(ctx, jobID, state.JobRolledBack, "metadata-rollback-complete")
+	return nil
+}
+
+func (m *Manager) failRetarget(ctx context.Context, id string, rollback bool, cause error) error {
+	var before interface{ BeforeCommit() bool }
+	retryable := errors.As(cause, &before) && before.BeforeCommit()
+	err := m.store.FailRetarget(context.WithoutCancel(ctx), id, rollback, retryable, cause)
+	if err != nil {
+		return fmt.Errorf("job %s requires manual verification: %w", id, errors.Join(cause, err))
+	}
+	if retryable {
+		return cause
+	}
+	return fmt.Errorf("job %s has an uncertain PostgreSQL outcome, verify bindings manually: %w", id, cause)
 }
 
 func (m *Manager) validateJobPlan(ctx context.Context, jobID string, plan model.MigrationPlan) error {

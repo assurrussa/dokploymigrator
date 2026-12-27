@@ -74,3 +74,58 @@ func TestAppendEventRequiresExistingJob(t *testing.T) {
 		t.Fatal("expected foreign key error for missing job")
 	}
 }
+
+func TestProtectedJobsUseChronologicalUTCOrder(t *testing.T) {
+	ctx := t.Context()
+	store, err := Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	for id, stamp := range map[string]string{
+		"whole-second": "2026-10-01T00:00:00Z",
+		"short":        "2026-10-01T00:00:00.1Z",
+		"latest":       "2026-10-01T00:00:00.100001Z",
+	} {
+		if err = store.CreateJob(ctx, Job{ID: id, Status: JobSucceeded}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = store.db.ExecContext(ctx, "UPDATE jobs SET updated_at = ? WHERE id = ?", stamp, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ids, err := store.ProtectedJobIDs(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := ids["latest"]; !ok || len(ids) != 1 {
+		t.Fatalf("wrong protected job: %v", ids)
+	}
+}
+
+func TestDeleteJobRechecksWindowAfterFinishApply(t *testing.T) {
+	ctx := t.Context()
+	a, b, plan := claimFixture(t)
+	if err := a.BeginApply(ctx, "unrelated", plan); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.CreateJob(ctx, Job{ID: "recent", Status: JobSucceeded}); err != nil {
+		t.Fatal(err)
+	}
+	ids, err := b.ProtectedJobIDs(ctx, 1)
+	if _, protected := ids["unrelated"]; err != nil || protected {
+		t.Fatalf("unexpected initial window %v, %v", ids, err)
+	}
+	if err := a.FinishApply(ctx, "unrelated", plan, "{}", "report"); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.DeleteJobOutsideWindow(ctx, "unrelated", 1); !errors.Is(err, ErrJobLocked) {
+		t.Fatalf("expected protected job: %v", err)
+	}
+	if events, err := b.ListEvents(ctx, "unrelated"); err != nil || len(events) != 2 {
+		t.Fatalf("lost job history %v: %v", events, err)
+	}
+	if err := b.DeleteJobOutsideWindow(ctx, "recent", 1); err != nil {
+		t.Fatal(err)
+	}
+}

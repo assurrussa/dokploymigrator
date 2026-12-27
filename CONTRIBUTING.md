@@ -36,4 +36,4 @@ The project intentionally keeps runtime dependencies small:
 
 ## Scope Notes
 
-Metadata retargeting is implemented. Full S3 volume/database restore orchestration is planned but not complete.
+The [recovery guide](docs/recovery.md) describes supported restores and the approval boundaries for metadata and data operations.

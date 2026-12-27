@@ -2,6 +2,10 @@
 
 This guide is for operators running Dokploy Migrator against a real Dokploy installation.
 
+## Outage assessment and recovery
+
+Read [Recovery](recovery.md) before planning. A read-only report can run without an admin token. The optional restore workflow has separate confirmation and safety checks.
+
 ## Scope and Deployment Fit
 
 Dokploy Migrator changes Dokploy PostgreSQL metadata. It does not move Docker runtime state. Use it when a dead or unavailable server still owns Dokploy resources in the database and the operator can redeploy the affected resources after retargeting.
@@ -104,7 +108,7 @@ remove those lines from the manual query.
 8. Type `APPLY`.
 9. Apply metadata retargeting for the selected resources.
 10. Verify PostgreSQL rows.
-11. Redeploy affected resources in Dokploy.
+11. Restore and verify data before starting dependent applications. Use the recovery preview for supported jobs, or proceed manually.
 
 ## Verify Apply
 
@@ -180,6 +184,10 @@ the PostgreSQL write uses `NULL`.
 ## Job History
 
 The UI shows job history in pages of 50 records. The newest 50 jobs are protected from deletion so the latest dry-run/apply/rollback audit window stays available.
+
+Active jobs, recovery reservations and jobs holding resource locks are also protected. If the checkpoint is `apply-retarget-uncertain` or `rollback-retarget-uncertain`, inspect the corresponding PostgreSQL rows and the job journal before taking further action. A connection failure can leave the result unknown. Refresh job history to check whether the server recorded a final outcome.
+
+Older versions used `failed` with `apply-retarget` or `rollback-retarget` for both rejected and uncertain writes. These journals are protected from deletion. Check the affected rows manually because older versions did not persist resource locks.
 
 List a page through the API:
 
@@ -270,11 +278,7 @@ already contains that hash. Stored-plan validation, schema drift checks,
 allowed tables/ID columns, and affected-row checks still apply. Retargeting
 writes run in one PostgreSQL transaction.
 
-A successful response is HTTP 200 with `{"status":"applied"}`. This changes
-Dokploy metadata only: it does not move containers, services, volumes, or data,
-and does not automatically redeploy resources. Verify and redeploy the affected
-resources in Dokploy after apply, with the manual Docker/Swarm checks described
-above.
+A successful apply returns HTTP 200 and `{"status":"applied"}`. Keep a copy of the submitted selection for rollback. Verify bindings and restore the data before starting dependent services. External recovery requires a [separate preview and confirmation](recovery.md).
 
 ## CLI Apply
 
@@ -294,7 +298,7 @@ in `MIGRATOR_SCHEMA_ALLOWLIST`.
 
 ## Rollback
 
-Rollback reverses the reviewed plan rows. Use it only after checking the plan
+Rollback accepts exactly the rows of a successful apply. Keep the selected plan JSON if applying a subset. A pending or uncertain write, a legacy job with no durable selection, or a recovery reservation cannot be rolled back automatically. Use it only after checking the plan
 and current database state. It uses the same schema approval boundary as apply:
 pass the current `schemaHashApproval`, or leave it empty only when
 `MIGRATOR_SCHEMA_ALLOWLIST` contains the current schema hash.

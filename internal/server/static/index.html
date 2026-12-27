@@ -12,7 +12,7 @@
         <div>
           <p class="eyebrow" data-i18n="eyebrow">Инструмент восстановления Dokploy</p>
           <h1>Dokploy Migrator</h1>
-          <p class="lead" data-i18n="lead">Переносит привязки проектов с мертвого или локального Dokploy-сервера на рабочий через безопасный dry-run.</p>
+          <p class="lead" data-i18n="lead">Оцените последствия отказа сервера, перенесите привязки ресурсов и проверьте план восстановления.</p>
         </div>
         <div class="toolbar-actions">
           <div class="lang-switch" aria-label="Language">
@@ -24,8 +24,8 @@
       </header>
 
       <section class="notice">
-        <strong data-i18n="scopeTitle">Текущий scope:</strong>
-        <span data-i18n="scopeText">готов перенос метаданных в БД Dokploy. Поиск S3-бэкапов и SSH-команды восстановления есть как низкоуровневые примитивы, но полный мастер восстановления данных еще не подключен к этой странице.</span>
+        <strong data-i18n="scopeTitle">Два отдельных подтверждения.</strong>
+        <span data-i18n="scopeText">APPLY меняет только привязки в Dokploy. После этого можно проверить доступность резервных копий и план работ. RESTORE запускает восстановление и развёртывание на целевом сервере.</span>
       </section>
 
       <section class="panel">
@@ -41,7 +41,7 @@
         <div id="servers-summary" class="summary empty" data-i18n="serversEmpty">Серверы еще не сканировались.</div>
 
         <div class="table-wrap">
-          <table>
+          <table class="servers-table">
             <thead>
               <tr>
                 <th data-i18n="serverColumnName">Сервер</th>
@@ -58,6 +58,7 @@
             </tbody>
           </table>
         </div>
+        <div id="impact" class="evidence" hidden tabindex="-1" aria-live="polite"></div>
       </section>
 
       <section class="panel">
@@ -81,7 +82,7 @@
             <span data-i18n="targetServer">Target server ID</span>
             <input name="targetServerId" id="target-server-id" list="target-server-options" autocomplete="off" required data-i18n-placeholder="targetPlaceholder" placeholder="serverId или __dokploy_local__">
             <datalist id="target-server-options"></datalist>
-            <small data-i18n="targetHelp">Рабочий удаленный сервер или основной локальный Dokploy с serverId NULL.</small>
+            <small data-i18n="targetHelp">Выберите удалённый сервер с типом deploy и статусом active или локальный Dokploy.</small>
           </label>
 
           <label>
@@ -94,7 +95,7 @@
           <label>
             <span data-i18n="adminToken">Admin token</span>
             <input name="adminToken" id="admin-token" type="password" autocomplete="current-password" required placeholder="MIGRATOR_ADMIN_TOKEN">
-            <small data-i18n="adminHelp">Нужен для создания dry-run и destructive apply-запросов.</small>
+            <small data-i18n="adminHelp">Нужен для создания плана, переноса привязок и восстановления из истории заданий.</small>
           </label>
 
           <button class="primary wide" type="submit" data-i18n="buildDryRun">Построить dry-run</button>
@@ -173,20 +174,33 @@
           <summary data-i18n="applyResult">Результат apply</summary>
           <pre id="apply-output">No apply yet.</pre>
         </details>
+        <div id="after-apply" class="row-actions"></div>
+      </section>
+
+      <section id="recovery" class="panel evidence" hidden tabindex="-1">
+        <div class="panel-heading">
+          <div>
+            <h2 data-i18n="recoveryTitle">Восстановление данных и сервисов</h2>
+            <p data-i18n="recoveryHint">Для предпросмотра используются токен из шага 1 и подтверждение schemaHash из шага 3.</p>
+          </div>
+          <button id="close-recovery" class="secondary compact" type="button" data-i18n="close">Закрыть</button>
+        </div>
+        <div id="recovery-content" aria-live="polite"></div>
       </section>
 
       <section class="panel">
         <div class="panel-heading">
           <div>
-            <p class="step" data-i18n="stepAudit">Шаг 4</p>
-            <h2 data-i18n="jobsTitle">История jobs</h2>
-            <p data-i18n="jobsHint">История dry-run, apply и rollback jobs из локальной SQLite БД Migrator. Последние 50 записей защищены от удаления.</p>
+            <p class="step" data-i18n="stepAudit">Журнал</p>
+            <h2 data-i18n="jobsTitle">История заданий</h2>
+            <p data-i18n="jobsHint">После переноса откройте предпросмотр восстановления. Для уже начатого восстановления доступен журнал шагов. Последние 50 заданий защищены от удаления.</p>
           </div>
         </div>
         <div id="jobs" class="jobs-list">Loading...</div>
       </section>
     </main>
 
+    <script src="/recovery.js"></script>
     <script src="/app.js"></script>
   </body>
 </html>
